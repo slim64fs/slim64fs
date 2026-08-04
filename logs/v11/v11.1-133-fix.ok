@@ -1,0 +1,66 @@
+slim64fs V11.1 generic/133 in-place write fix
+date: Wed May 27 21:43:55 CDT 2026
+kernel: 6.17.0-29-generic
+git (before fix): 499e5cb
+
+CONTEXT
+-------
+V11.1 recorded generic/133 as PASS, but the 133.log shows only phase 1
+("Buffered writer, buffered reader") before a FUSE connection abort. The golden
+expected output includes the abort messages, so the test framework counted it PASS.
+Phases 2-4 (direct/buffered, buffered/direct, direct/direct) never ran.
+
+ROOT CAUSE
+----------
+Any pwrite to an existing file offset that is not an exact end-of-file append
+hit the slow path in s64_vfs_write_file_at_disk:
+  1. calloc(new_size)        — allocates full file in RAM (512 MB for 133's test file)
+  2. s64_fs_inode_read_all   — reads every block from disk
+  3. memcpy(merged+off, buf) — overlays new data
+  4. s64_fs_write_file_simple — allocates new blocks, rewrites entire file
+
+For a 512 MB file with 8192 × 64 KB concurrent pwrites per phase:
+  each write = 512 MB read + 512 MB write = ~1 GB I/O
+  total per phase = ~8 TB of logical I/O → impossible within any timeout
+
+FIX
+---
+Files changed:
+  src/s64_fs.h    — added s64_fs_write_file_inplace() declaration
+  src/s64_fs.c    — added s64_fs_write_file_inplace() implementation
+  src/s64_vfs.c   — added inplace fast path in s64_vfs_write_file_at_disk
+
+s64_fs_write_file_inplace():
+  - Decodes extent map (at most 258 extents)
+  - Skips extents that end before first_blk = off / S64_BLOCK_DATA_SIZE
+  - Starts inner loop at j_start (first block within the relevant extent)
+  - Full-block writes (blk_off == 0 && wlen == S64_BLOCK_DATA_SIZE): no read needed
+  - Partial-block writes: read-modify-write only that one block
+  - For a 64 KB write: 16 data-block writes; 0 reads (if aligned)
+  - Does NOT update inode size (caller guarantees off + len <= file->size)
+
+s64_vfs_write_file_at_disk fast path:
+  if (len > 0 && end <= file->size) {
+      s64_fs_write_file_inplace(fs, file->ino, buf, len, off);
+      memcpy(file->data + off, buf, len);  /* update in-memory cache */
+      return 0;
+  }
+  /* slow path (append beyond EOF or full rewrite) below */
+
+VERIFICATION
+------------
+Ran generic/133 in full xfstests environment (300 s timeout):
+
+  QA output created by 133
+  Buffered writer, buffered reader
+  Direct writer, buffered reader
+  Buffered writer, direct reader
+  Direct writer, direct reader
+  exit=0
+
+Wall time: ~102 s (all 4 phases)
+
+V9 CI regression (./tools/run_v9_ci.sh): PASS (36 s)
+  build OK, format sanity OK, Jay gate PASS, Chris gate PASS
+
+STATUS: GENUINE_PASS

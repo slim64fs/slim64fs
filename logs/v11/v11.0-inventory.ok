@@ -1,0 +1,119 @@
+V11.0 — xfstests generic/ inventory and classification: COMPLETE
+date: 2026-05-21
+git_commit: b36bbfd
+kernel: 6.17.0-29-generic
+xfstests_install: /var/lib/xfstests (package install, -n flag confirmed present)
+env_file: tools/xfstests_slim64fs.env (FSTYP=slim64fs, pre-existing)
+
+note_dry_run: ./check -n failed — config validation rejects image-file TEST_DEV
+  before reaching test listing. Inventory produced via ls tests/generic/ +
+  per-test content analysis. Same information, no ambiguity.
+
+---
+
+total_generic_tests: 791
+
+classification_summary:
+  INFRA_SKIP_scratch:        527  (67%) — require SCRATCH_DEV second filesystem
+  INFRA_SKIP_blkdev_dm:       91  (overlap with no-scratch set, dm/loop/blkdev)
+  ENSHRINED_SKIP_xattr_acl:   15  — setxattr/getxattr/ACL (no handler registered)
+  ENSHRINED_SKIP_fallocate:   27  — fallocate (stub → ENOSYS, V10.2 documented)
+  ENSHRINED_SKIP_hardlinks:    7  — link() EOPNOTSUPP (V10.3 documented)
+  ENSHRINED_SKIP_flock:        2  — flock/fcntl locks (no handler, V10.2 documented)
+  ENSHRINED_SKIP_mmap:        18  — mmap/msync (no handler, V10.2 documented)
+  ENSHRINED_SKIP_ioctl:        4  — FIBMAP/FIEMAP/FS_IOC_* (no ioctl handler)
+  ENSHRINED_SKIP_cfr_seek:    15  — copy_file_range/SEEK_HOLE/SEEK_DATA (not implemented)
+  ENSHRINED_SKIP_reflink:     47  — reflink/dedupe/clone/CoW/io_uring/encryption/
+                                     idmapped/leases/delegation (not in scope)
+  INFRA_SKIP_root_sysctl:      5  — require root/chattr/sysctl/hugepages
+  INFRA_SKIP_libaio:          10  — require libaio (AIO not wired in FUSE layer)
+  GENUINE_CANDIDATE:          71  — no hard infra or stub barriers
+
+note: categories overlap; some tests appear in multiple buckets.
+  Total unique INFRA+ENSHRINED skip ≥ 527. Genuine candidates = 71.
+
+---
+
+GENUINE_CANDIDATE list (71 tests):
+  001 005 006 007 010 011 013 014 023 024 028 035 036 075 087 088 091 100
+  123 125 126 131 133 184 192 193 207 208 209 210 212 221 241 245 249 257
+  258 263 308 309 310 313 314 355 360 362 363 364 394 426 443 450 467 471
+  477 521 522 532 591 632 637 639 650 676 680 694 701 736 756 763 777
+
+---
+
+MUST_PASS: (exercises implemented surface area — FAIL = bug)
+
+  001  — creat/write/unlink chain; data corruption check
+  005  — symlinks, ELOOP detection (symlink + readlink implemented)
+  011  — dirstress: mkdir/rmdir/readdir under load
+  013  — fsstress: multi-op stress on TEST_DIR (V8.4: 100/100 PASS; no hard deps)
+  023  — renameat2 no flags (rename implemented)
+  024  — renameat2 RENAME_NOREPLACE (rename + EEXIST semantics)
+  075  — fsx non-AIO: read/write/truncate correctness
+  087  — file access + modification time updates (utimens implemented)
+  091  — fsx direct IO (O_DIRECT silently ignored by FUSE; data still flows)
+  100  — tar untar round-trip (create/mkdir/write/readdir/stat)
+  125  — ftruncate test (truncate implemented)
+  192  — atime semantics (noatime policy documented V10.6)
+  193  — setattr permission checks (chmod/chown implemented)
+  221  — ctime update via futimens without UTIME_OMIT
+  245  — rename onto non-empty target fails with ENOTEMPTY
+  309  — directory mtime/ctime updated on rename
+  313  — ctime + mtime updated on truncate/ftruncate
+  360  — symlink to very long path (readlink round-trip)
+  763  — zero-byte write semantics
+
+  spec_corrections:
+    generic/002: spec listed as MUST_PASS — actually ENSHRINED_SKIP (hardlinks)
+    generic/062: spec called "fsync durability keystone" — actually xattr/setfattr test
+                 (ENSHRINED_SKIP — xattr not implemented)
+    generic/013: spec listed as "rename correctness" — actually fsstress
+                 (still MUST_PASS, correct bucket, wrong description in spec)
+
+ENSHRINED_SKIP_pre_classified: (already documented; rationale in docs/known_limitations.md)
+
+  035  — overwriting rename dir-handle fstat (FUSE identity gap, V8.5 + V10.7)
+  131  — lockfile_simple (flock not implemented, V10.2)
+  025  — renameat2 RENAME_EXCHANGE (not implemented)
+  078  — renameat2 RENAME_WHITEOUT (not implemented)
+
+UNKNOWN → must run in V11.1 (resolve all before V11.2 closes):
+
+  006 007 010 014 028 036 088 123 126 133 184 207 208 209 210 212 241 249
+  257 258 263 308 310 314 355 362 363 364 394 426 443 450 467 471 477 521
+  522 532 591 632 637 639 650 676 680 694 701 736 756 777
+
+  (48 tests — run them, read the output, classify every line)
+
+---
+
+INFRA_SKIP_scratch examples (representative — 527 total):
+  003 015 017 018 019 027 029 030 031 032 033 ... (all require _scratch_mkfs or
+  SCRATCH_MNT — need a second formatted filesystem; FUSE image model provides
+  one device only; no scratch filesystem possible without a second image + mkfs)
+
+INFRA_SKIP_blkdev_dm examples (representative — 91 in no-scratch set):
+  004 008 009 012 016 020 021 022 ... (require block device as TEST_DEV, or
+  dm/losetup geometry — image file is not a block device)
+
+ENSHRINED_SKIP_xattr examples (15 tests):
+  020 026 070 093 097 099 237 375 389 444 533 688 689 697 728
+  (setxattr/getxattr/ACL — no FUSE handler; returns ENOTSUP, V10.2 documented)
+
+ENSHRINED_SKIP_fallocate examples (27 tests):
+  (fallocate stub → ENOSYS; libc posix_fallocate fallback masks ENOSYS at
+  syscall layer; V10.2 documented)
+
+ENSHRINED_SKIP_reflink (47 tests in candidate set):
+  116 118 119 121 122 134 136 138 139 142 143 150 151 154 159 160 181 182
+  303 304 407 408 463 516 548 549 550 571 582 583 584 592 602 612 616 617
+  633 644 645 656 678 693 739 759 760 786 787
+  (reflink/dedupe/CoW/io_uring/encryption/idmapped/leases — none in scope for
+  removable flash media workload)
+
+---
+
+v11.0_status: COMPLETE
+next_step: V11.1 — run the 71 GENUINE_CANDIDATE tests; capture full output to
+           logs/v11/raw/v11.1-full-run.txt

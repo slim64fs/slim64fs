@@ -1,0 +1,22 @@
+V11.7 — baby_xfstests mirrors: COMPLETE
+date: 2026-05-21
+git_commit: (post-b36bbfd)
+
+new_tests:
+  105: generic/309 mirror — directory mtime+ctime updated on cross-dir overwrite rename
+       added to tools/baby_xfstests.sh, verified PASS
+
+regression_coverage:
+  generic/309 → test 105 ✓ (the only real V11 bug → now covered in CI)
+  generic/208 → INFRA_TIMEOUT, no mirror needed (not a slim64fs bug)
+  generic/241 → environment artifact, no mirror needed
+  generic/363 → environment artifact, no mirror needed
+  generic/632 → INFRA_NAMESPACE, no mirror needed (not a slim64fs bug)
+  generic/736 → INFRA_TIMEOUT, no mirror needed (not a slim64fs bug)
+
+baby_xfstests_result (V11.3 build):
+  PASS: 75  FAIL: 2  SKIP: 3
+  failures: 090 (block leak, pre-existing), 091 (block leak cascade, pre-existing)
+  pre-existing failures confirmed on unmodified b36bbfd — not introduced in V11
+
+v11.7_status: COMPLETE

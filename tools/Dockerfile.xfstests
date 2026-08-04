@@ -1,0 +1,70 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# step 1: base tools only — known good
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    git \
+    bc \
+    python3 \
+    indent \
+    dump \
+    kmod \
+    ca-certificates \
+    fuse3 \
+    libfuse3-dev \
+    dosfstools \
+    exfatprogs \
+    fuse2fs \
+    e2fsprogs \
+    xfsprogs \
+    xfslibs-dev \
+    autoconf \
+    automake \
+    libtool \
+    libtool-bin \
+    libaio-dev \
+    libacl1-dev \
+    libattr1-dev \
+    uuid-dev \
+    liburing-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# step 2: universe packages separately so failure is obvious
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    exfat-fuse \
+    fusefat \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN echo 'user_allow_other' >> /etc/fuse.conf
+
+RUN git clone --depth=1 \
+    https://github.com/kdave/xfstests.git \
+    /xfstests \
+    && cd /xfstests \
+    && make -j$(nproc) \
+    && make install
+
+WORKDIR /slim64fs
+COPY . .
+
+RUN mkdir -p /tmp/slim64fs-phase9 \
+    && chmod +x tools/*.sh \
+    && SLIM64_BUILD_DIR=/tmp/slim64fs-phase9 tools/build_phase9.sh
+
+# Deploy ops file and local config into the installed xfstests tree
+COPY tools/common.slim64fs        /var/lib/xfstests/common/slim64fs
+COPY tools/local.config           /var/lib/xfstests/local.config
+COPY tools/xfstests_entrypoint.sh /usr/local/bin/xfstests_entrypoint.sh
+COPY tools/mount.slim64fs         /sbin/mount.slim64fs
+RUN chmod +x /usr/local/bin/xfstests_entrypoint.sh /sbin/mount.slim64fs
+
+# Patch xfstests common/rc and common/config for slim64fs FUSE support
+RUN python3 tools/patch_xfstests.py
+
+ENV SLIM64_BUILD_DIR=/tmp/slim64fs-phase9
+ENV FSSTRESS=/var/lib/xfstests/ltp/fsstress
+
+CMD ["/usr/local/bin/xfstests_entrypoint.sh", "-g", "auto"]

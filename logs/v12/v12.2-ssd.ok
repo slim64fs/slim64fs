@@ -1,0 +1,18 @@
+V12.2 SSD media matrix: PASS
+recorded: 2026-05-22
+verified_on: 2026-05-25
+
+scope:
+  jay_gate_full: PASS (correctness)
+  chris_gate_full: PASS (correctness)
+  chris_drop_w3_w6_x3: PASS (12/12)
+
+primary_evidence:
+  logs/v12/media_matrix/ssd.md
+  logs/v12/jay_gate_summary.txt   (entry timestamp=20260522-102425, verdict=PASS)
+  logs/v12/chris_gate_summary.txt (entry timestamp=20260522-153441, verdict=PASS)
+  logs/v12/chris_drop_summary.txt (entry timestamp=20260522-154055, overall_verdict=PASS)
+
+notes:
+  early failed attempts are preserved in summaries and explicitly superseded by passing runs.
+  performance thresholds are tmpfs-calibrated; physical SSD validation is correctness-first.

@@ -1,0 +1,50 @@
+--- Chris Drop Run ---
+timestamp:   20260516-010233
+git_commit:  04f5f7a
+kernel:      6.17.0-23-generic
+windows:     W3 W4 W5 W6
+seeds:       3
+log_dir:     logs/v9/chris_drop_20260516-010233
+
+WINDOW   SEED   FSCK_EXIT    NAMESPACE    VERDICT    NOTES   
+W3       1      1            OK           PASS       ORPHAN(tolerated)
+W3       2      1            OK           PASS       ORPHAN(tolerated)
+W3       3      1            OK           PASS       ORPHAN(tolerated)
+W4       1      0            OK           PASS       clean   
+W4       2      0            OK           PASS       clean   
+W4       3      0            OK           PASS       clean   
+W5       1      1            OK           PASS       ORPHAN(tolerated)
+W5       2      1            OK           PASS       ORPHAN(tolerated)
+W5       3      1            OK           PASS       ORPHAN(tolerated)
+W6       1      1            OK           PASS       ORPHAN(tolerated)
+W6       2      1            OK           PASS       ORPHAN(tolerated)
+W6       3      1            OK           PASS       ORPHAN(tolerated)
+
+overall_verdict: PASS
+wall_clock_s:    11
+
+--- Chris Drop Run ---
+timestamp:   20260516-073819
+git_commit:  04f5f7a
+kernel:      6.17.0-23-generic
+windows:     W3 W4 W5 W6
+seeds:       3
+log_dir:     logs/v9/chris_drop_20260516-073819
+
+WINDOW   SEED   FSCK_EXIT    NAMESPACE    VERDICT    NOTES   
+W3       1      1            OK           PASS       ORPHAN(tolerated)
+W3       2      1            OK           PASS       ORPHAN(tolerated)
+W3       3      1            OK           PASS       ORPHAN(tolerated)
+W4       1      0            OK           PASS       clean   
+W4       2      0            OK           PASS       clean   
+W4       3      0            OK           PASS       clean   
+W5       1      1            OK           PASS       ORPHAN(tolerated)
+W5       2      1            OK           PASS       ORPHAN(tolerated)
+W5       3      1            OK           PASS       ORPHAN(tolerated)
+W6       1      1            OK           PASS       ORPHAN(tolerated)
+W6       2      1            OK           PASS       ORPHAN(tolerated)
+W6       3      1            OK           PASS       ORPHAN(tolerated)
+
+overall_verdict: PASS
+wall_clock_s:    11
+

@@ -1,0 +1,42 @@
+V11.2 — zero UNKNOWN: COMPLETE
+date: 2026-05-21
+git_commit: b36bbfd
+
+v11.0_unknown_count: 50 tests required V11.1 run to classify
+v11.1_resolved: 50 / 50 — zero remaining UNKNOWN
+
+---
+resolution_table (50 formerly-UNKNOWN tests):
+
+  PASS → confirmed GENUINE (35 tests):
+    006 007 028 036 088 126 133 207 209 210 212 249 257 258 263
+    308 310 362 364 394 426 443 467 471 477 521 522 532 591 637
+    639 650 676 756 777
+
+  FAIL → SLIM64FS_BUG (3 tests) [→ V11.3/V11.4 work]:
+    241  FUSE_CRASH — concurrent file workload (dbench) kills FUSE connection
+    363  FUSE_CRASH — mmap write + msync aborts FUSE transport at op 75927/100000
+    736  FUSE_CRASH — heavy rename+readdir kills FUSE connection
+
+  FAIL → reclassify INFRA_SKIP (2 tests):
+    208  INFRA_TIMEOUT — aio-dio binary not in package install; exceeds 120s limit
+    632  INFRA_NAMESPACE — needs CAP_SYS_ADMIN (CLONE_NEWNS) to test mount counting
+
+  NOTRUN → ENSHRINED_SKIP (1 test):
+    014  sparse files not supported — Fill-or-Kill invariant; blocks have CRC or don't exist
+
+  NOTRUN → INFRA_SKIP (9 tests):
+    010  dbtest binary not built in xfstests package install
+    123  fsgqa user not defined in test environment
+    184  fuse does not support mknod/mkfifo (kernel FUSE limitation, not slim64fs)
+    314  fsgqa user not defined
+    355  fsgqa user not defined
+    450  sector size < half block size not applicable to slim64fs (4096-byte blocks)
+    680  fsgqa user not defined
+    694  requires ≥4GB free on test mount (1G image insufficient for this stress test)
+    701  requires ≥5GB free on test mount (1G image insufficient for this stress test)
+
+---
+unknown_count_after_v11.1: 0
+v11.2_status: COMPLETE
+next: V11.5 — write docs/xfstests_notrun.md with full ENSHRINED/INFRA rationale

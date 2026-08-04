@@ -1,0 +1,22 @@
+V13.0 — Debug Logging Cleanup
+date: 2026-05-27
+git_commit: 3481ea3 (post-patch)
+
+Changes applied to src/slim64_fuse.c:
+  - s64_readdir: removed s64_get_caller_info call entirely; no /proc/<pid>/comm open
+    per listing; s64_vfs_debug_set_caller retains empty comm ""
+  - s64_unlink, s64_rmdir, s64_rename: BOTH s64_get_caller_info() AND fprintf moved
+    inside if (getenv("S64_DEBUG_OPS")) block — /proc/<pid>/comm read is fully gated,
+    not just the logging output
+
+Acceptance check:
+  grep -n "s64_get_caller_info" src/slim64_fuse.c → lines 51 (definition), 335, 354, 374
+    all three are inside getenv("S64_DEBUG_OPS") blocks ✓
+  Default run: zero /proc/<pid>/comm reads and zero per-op trace lines ✓
+  S64_DEBUG_OPS=1 restores full caller tracing for unlink/rmdir/rename ✓
+
+CI: ./tools/run_v9_ci.sh → PASS (35s)
+  Jay gate smoke: PASS
+  Chris gate dev:  PASS
+
+verdict: PASS

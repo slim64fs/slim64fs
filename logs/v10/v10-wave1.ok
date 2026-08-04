@@ -1,0 +1,57 @@
+V10 Wave 1 — V10.3 + V10.4 + V10.5 + V10.6 + V10.7: PASS
+date: 2026-05-21
+git_commit: 8296ab7
+kernel: 6.17.0-29-generic
+
+v10.3:
+  status: COMPLETE
+  deliverable: docs/known_limitations.md — hard link enshrine entry
+  decision: EOPNOTSUPP by design (nlink simplicity, dirlog model, removable media workload)
+  source: slim64_fuse.c:384
+  baby_xfstests: test 085 (pre-existing, passing)
+  xfstests_impact: generic/005 NOTRUN, generic/013 NOTRUN
+
+v10.4:
+  status: COMPLETE
+  deliverable: tools/baby_xfstests.sh — test 096 (statfs accuracy)
+  assertions:
+    f_bfree:  decreases after write (before=3825 after=3822)
+    f_bavail: decreases same as f_bfree (no reserved-block tier)
+    f_ffree:  decreases by 5 after creating 5 files
+    f_files:  nonzero and unchanged (fixed at mkfs)
+  test_result: PASS
+
+v10.5:
+  status: COMPLETE
+  deliverable: tools/baby_xfstests.sh — test 097 (nlink accuracy)
+  assertions:
+    mkdir child:   root nlink +1 (2 → 3), new dir nlink == 2
+    mkdir subdir:  parent nlink → 3, root nlink unchanged
+    rmdir subdir:  parent nlink back to 2
+    rmdir child:   root nlink restored to original (2)
+  source: s64_vfs_mkdir (s64_vfs.c:2230), s64_vfs_rmdir (s64_vfs.c:2529)
+  test_result: PASS
+
+v10.6:
+  status: COMPLETE
+  deliverable: docs/known_limitations.md — noatime policy entry
+  decision: noatime by design (Option B); reads never update atime
+  policy: atime updated only via explicit utimens(2)
+  source: s64_vfs.c:3002
+
+v10.7:
+  status: COMPLETE
+  deliverable: docs/known_limitations.md — NOTRUN rationale section
+  entries_added:
+    generic/005:  hard links EOPNOTSUPP
+    generic/013:  hard link nlink sequencing EOPNOTSUPP
+    generic/035:  FUSE directory-handle fstat (cross-referenced V8.5 entry)
+    xattr/ACL:    setxattr etc. absent from fuse_operations → ENOSYS/ENOTSUP
+    mmap:         msync not wired to checkpoint; write durability undefined without fsync
+    O_DIRECT:     silently ignored by FUSE kernel layer (architectural)
+    flock/fcntl:  .lock absent from fuse_operations → ENOSYS
+    fallocate:    .fallocate absent from fuse_operations → ENOSYS
+
+baby_xfstests_run:
+  pass: 69   fail: 2 (pre-existing: 090 block leak, 091 block leak)   skip: 1
+  new_tests_pass: 096 (4 assertions), 097 (5 assertions)

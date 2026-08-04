@@ -1,0 +1,64 @@
+--- Jay Gate Run ---
+stage:             full
+timestamp:         20260521-222045
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --jay --jay-count 7500 --jay-size 1M --profile full /tmp/slim64fs-jay-mnt
+log_dir:           logs/v12/jay_full_20260521-222045
+wall_clock_s:      212
+bench_exit:        N/A
+fsck_post_bench:   N/A
+fsck_post_cleanup: N/A
+mount_time_before_ms: 5673
+mount_time_after_ms:  N/A
+verdict:           FAIL
+
+--- Jay Gate Run ---
+stage:             full
+timestamp:         20260521-231030
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --jay --jay-count 7500 --jay-size 1M --profile full /tmp/slim64fs-jay-mnt
+log_dir:           logs/v12/jay_full_20260521-231030
+wall_clock_s:      18274
+bench_exit:        4
+fsck_post_bench:   0
+fsck_post_cleanup: 0
+mount_time_before_ms: 25127
+mount_time_after_ms:  30411
+verdict:           FAIL
+
+--- Jay Gate Run ---
+stage:             full
+timestamp:         20260522-102425
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --jay --jay-count 7500 --jay-size 1M --profile full /tmp/slim64fs-jay-mnt
+log_dir:           logs/v12/jay_full_20260522-102425
+wall_clock_s:      18616
+bench_exit:        4
+fsck_post_bench:   0
+fsck_post_cleanup: 0
+mount_time_before_ms: 39125
+mount_time_after_ms:  43312
+verdict:           PASS
+
+--- Jay Gate Run ---
+stage:             full
+timestamp:         20260522-205805
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --jay --jay-count 7500 --jay-size 1M --profile full /tmp/slim64fs-jay-mnt
+log_dir:           logs/v12/jay_full_20260522-205805
+wall_clock_s:      1733
+bench_exit:        4
+fsck_post_bench:   0
+fsck_post_cleanup: 0
+mount_time_before_ms: 12253
+mount_time_after_ms:  12209
+verdict:           PASS
+

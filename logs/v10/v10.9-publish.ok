@@ -1,0 +1,23 @@
+V10.9 publish: PASS
+date: 2026-05-21
+git_commit: 8296ab7bf700ee85de17738415a6c59251422c99
+kernel: 6.17.0-29-generic
+
+v10_complete:
+  milestones: V10.0 through V10.8 — all PASS
+  baby_xfstests: 74 PASS / 2 FAIL (pre-existing block leak 090, 091) / 3 SKIP
+  new_tests_v10: 096, 097, 098, 099, 100, 101, 102, 103, 104
+  known_limitations: no TBD entries
+  format_version: 0x00090002 (unchanged)
+  notrun_rationales: all documented in docs/known_limitations.md
+  fuse_op_coverage: 25-op table in docs/known_limitations.md §V10.8
+
+publish_checklist:
+  txn_block_recovery:         DONE (V10.1)
+  stubs_tested_or_documented: DONE (V10.2–V10.3)
+  statfs_nlink_pass:          DONE (V10.4–V10.5)
+  atime_policy_documented:    DONE (V10.6)
+  notrun_rationales_written:  DONE (V10.7)
+  coverage_audit_complete:    DONE (V10.8)
+  known_limitations_no_tbd:   DONE
+  readme_updated:             DONE

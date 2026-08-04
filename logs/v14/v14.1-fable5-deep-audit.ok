@@ -1,0 +1,100 @@
+V14.1 — Claude Fable 5 Deep Audit Round (security + performance)
+date: 2026-07-08 .. 2026-07-09
+git_commits: 0681eed (fixes) 41511bd (gate evidence) e8bbd38 (doc accuracy)
+             b0763de (shootout) c606a07 (audit documentation)
+
+Scope: second Fable 5 pass — full manual line-by-line scan of all 21 src/
+files plus the build system. Two standing reports produced:
+  audit/2026-07-08_security_recommendations.md      (13 findings, est. diffs)
+  audit/2026-07-08_optimization_recommendations.md  (12 findings, ranked)
+Resolution ledger: spec/slim64fs_v14.md §V14.1.
+
+Security — 13/13 fixed (2 HIGH, 6 MEDIUM, 5 LOW):
+  H1  s64_dirlog_free_chain 4096-cycle cap (crafted image hung first fsync)
+  H2  flock image locking — EX writable / SH readonly; double mount,
+      mkfs-on-mounted, check-while-mounted now EBUSY
+  M1  s64_is_ancestor bounded (parent cycle -> rename EINVAL, not hang)
+  M2  s64_dirent_name_valid ('/'/NUL) in dirent validation; dirlog replay
+      additionally rejects "."/".." records
+  M3  handle_refs ino pinning — no recycling under a live fh;
+      unlink-while-open keeps mode-only orphan, reclaimed at last close
+  M4  default_permissions always on; caller uid/gid at create/mkdir/symlink;
+      mkfs root owned by formatting user
+  M5  block-device size check at mount (was S_ISREG only)
+  M6  heap path splitter everywhere (~4KB legal paths); dead 512B splitter cut
+  L1  commit CRC over wire form + 4 zero pad (legacy images verified valid)
+  L2  mount-time allocations clamped to extent-reachable sizes
+  L3  RWF_DSYNC fallback to pwrite+fdatasync
+  L4  S64_DEBUG_OPS getenv cached
+  L5  s64_fs_format refuses valid FS (EEXIST); s64_fs_format_force for --force
+
+Performance — fixed this round:
+  O1  release build flags (-O2 -DNDEBUG default; SLIM64_DEBUG=1 for -O0 -g)
+      + hardware CRC32C via function target("sse4.2") attribute with runtime
+      __builtin_cpu_supports dispatch (was #if defined(__SSE4_2__), which
+      compiled the hw path out of the default build so every CRC ran in
+      software). CRC throughput on this host: old shipped path (sw @ -O0)
+      1.15 GB/s -> new (hw @ -O2) 12.4 GB/s = ~10.8x streaming, ~11x on 4KB
+      blocks. s64_crc32c_impl_name() logged at mount under S64_DEBUG.
+  O2  debug verification (s64_debug_verify_dir_lifecycle / inode_death_precheck
+      / verify_dir_basic / upsert dup-scan) gated behind !NDEBUG — the O(n^2)
+      per-op inode-read scans and abort()-on-invariant now compile out of the
+      release binary; debug builds (make test) keep them.
+  O3  per-bitmap-block dirty tracking: s64_bitmap_cache_flush writes only the
+      bitmap blocks touched since the last flush instead of the whole bitmap.
+      Eliminates the O(bitmap_size) write amplification on every allocation
+      (was ~3.6MB written per 4KB block allocated on a 119GB card).
+  O4  statfs free-count from bitmap cache + popcount (no per-call disk scan)
+  O5  mtime/ctime stamped in fs-layer write paths (extend/in-place/rewrite);
+      FUSE per-write resolve/getattr/utime round-trip removed
+  O6  per-directory dirlog tail cache — appends O(chain) -> O(1)
+  O8  batched data I/O (s64_fs_write_data_run / s64_fs_inode_read_at,
+      64-block bounce, per-block CRC unchanged) + stack buffers replace
+      per-4KB malloc/free
+Open (scoped, next wave): O7 incremental checkpoint, O9 cursor run-alloc,
+  O10 ARM hardware CRC, O11 dirlog free-chain single inode write, O12
+  software slice-by-8.
+
+O1 re-baseline note: CRC micro-bench measured on this dev host only; the V12
+physical media-matrix numbers (docs/media_matrix.md) were captured on the old
+sw@-O0 binary and MUST be re-run on the -O2/hw binary before being quoted as
+current. Tracked as a V14.2 item.
+
+O3 correctness proof: 512MB image (4 bitmap blocks), heavy scattered
+alloc/free churn -> slim64fs-check CLEAN 0/0/0, fsck reachability reconcile
+bitmap=0 repairs, all survivor files read back intact across a recovery+
+checkpoint cycle.
+
+Also delivered:
+  - Directory depth <= 16 writer-enforced (S64_DIR_DEPTH_MAX, ENAMETOOLONG;
+    baby_xfstests 106; reader-tolerant; rename edge enshrined in
+    known_limitations.md)
+  - FORMAT.md commit-CRC coverage corrected to true 104 bytes (100 wire +
+    4 enshrined zero-pad) — previous "bytes 0-99" text was wrong for every
+    image ever written
+  - Shootout: POSIX permissions '—' -> shared WIN with ext2 (tally 6 -> 7)
+  - slim64fs.org re-rendered and synced (ledger, timeline, audit story)
+
+Acceptance checks (initial O4/O5/O6/O8 batch, commit 0681eed):
+  strict build (build_phase9.sh, -Werror -Wconversion): clean ✓
+  make clean + make (all targets): clean ✓
+  make test: 7/7 PASS ✓
+  s64_phase7_test: phase7 smoke ok ✓
+  make verify (baby_xfstests): PASS 78 / FAIL 0 / SKIP 3 (test 106 added) ✓
+  tools/run_v9_ci.sh: PASS ✓
+
+Acceptance checks (O1/O2/O3 batch, release build now -O2 -DNDEBUG):
+  strict -O2 build: clean (fortify warn_unused_result in burnin tool fixed) ✓
+  hw CRC: 66 crc32 insns in fuse binary (was 0), mount logs "hw-crc32c" ✓
+  make test (debug build, paranoia ON): 7/7 PASS ✓
+  s64_phase7_test: phase7 smoke ok ✓
+  make verify (release binary, paranoia OFF, O3 active): 78/0/3 ✓
+  tools/run_v9_ci.sh: PASS ✓
+  O3 multi-bitmap-block torture: CLEAN 0/0/0 (see proof above) ✓
+  legacy-image compatibility: image formatted+populated by pre-V14.1 binary
+    mounts and reads on V14.1 binary (commit-CRC unchanged on LE) ✓
+  on-disk format: unchanged (V9 0x00090002) ✓
+
+core LOC: 7,664 (cloc v1.98, 20 files); 8,896 physical (2026-07-09)
+
+verdict: PASS

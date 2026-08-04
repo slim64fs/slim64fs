@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# mount helper — called by `mount -t slim64fs device mountpoint [-o opts]`
+DEVICE="$1"
+MNT="$2"
+shift 2
+SLIM64_FUSE="${SLIM64_FUSE:-/tmp/slim64fs-phase9/slim64fs-fuse}"
+
+mountpoint -q "$MNT" 2>/dev/null && exit 0
+mkdir -p "$MNT"
+"$SLIM64_FUSE" "$DEVICE" "$MNT" "$@" -f -o fsname="$DEVICE",subtype=slim64fs &
+sleep 0.5
+mountpoint -q "$MNT"

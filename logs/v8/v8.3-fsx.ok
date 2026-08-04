@@ -1,0 +1,9 @@
+V8.3 fsx gate: PASS
+date: 2026-05-16
+mode: post-fsync
+ops: 4000 per seed
+seeds: 1..25 (25 seeds)
+remounts: 3
+result: 25 PASS / 0 FAIL
+all seeds: fsx_rc=0, fsck clean, manifest deterministic across remounts
+evidence: logs/v8/fsx_v8_1_20260516-044803/summary.txt

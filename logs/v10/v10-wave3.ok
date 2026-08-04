@@ -1,0 +1,35 @@
+V10 Wave 3 — V10.8 baby_xfstests coverage audit: PASS
+date: 2026-05-21
+git_commit: 8296ab7
+kernel: 6.17.0-29-generic
+
+v10.8:
+  status: COMPLETE
+  deliverable: tools/baby_xfstests.sh — tests 103–104
+              docs/known_limitations.md — V10.8 FUSE Op Coverage table (25 rows)
+
+  fuse_op_inventory:
+    total_registered: 25
+    real_implementations: 22
+    stubs: 1 (s64_link → EOPNOTSUPP)
+    lifecycle_hooks: 2 (s64_init, s64_destroy)
+
+  gaps_found: 2
+    s64_release: real implementation (s64_vfs_release_orphan), zero prior coverage
+    s64_chown:   real implementation, test 051 always skipped (requires root)
+
+  test_103 s64_release orphan reclaim:
+    result: PASS
+    assertion: unlink-while-open → fd still readable → close triggers release →
+               path gone → inode count recovered (no leak)
+
+  test_104 s64_chown self-chown:
+    result: PASS
+    assertion: chown to own uid/gid reaches s64_chown() without privilege;
+               uid/gid reflected in stat output
+
+  coverage_table: docs/known_limitations.md §V10.8 — 25-row table, all ops accounted for
+
+baby_xfstests_run:
+  pass: 74   fail: 2 (pre-existing: 090 block leak, 091 block leak)   skip: 3
+  new_tests_pass: 103, 104

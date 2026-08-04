@@ -1,0 +1,23 @@
+V10 Wave 4 — V10.9 publish: PASS
+date: 2026-05-21
+git_commit: 8296ab7
+kernel: 6.17.0-29-generic
+
+v10.9:
+  status: COMPLETE
+  deliverables:
+    spec/slim64fs_v10.md:     status → Complete 2026-05-21; milestone table all rows closed;
+                              version history row added
+    README.md:                V9 + V10 status lines added; known_limitations.md bullet
+                              updated to reference V10 POSIX stubs / NOTRUN rationales /
+                              25-op coverage table
+    logs/v10/v10.9-publish.ok: publish marker written (full checklist)
+    CLAUDE.md:                V10 marked CLOSED 2026-05-21
+
+v10_final_state:
+  baby_xfstests: 74 PASS / 2 FAIL (pre-existing: 090, 091 block leak) / 3 SKIP
+  tests_added_v10: 096 097 098 099 100 101 102 103 104  (9 new vs V9 baseline of 095)
+  known_limitations_tbd: 0
+  format_version: 0x00090002 (unchanged)
+  notrun_rationales: all documented
+  fuse_op_coverage: 25-op table complete

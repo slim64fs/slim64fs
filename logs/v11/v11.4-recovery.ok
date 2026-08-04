@@ -1,0 +1,54 @@
+V11.4 — FUSE crash root-cause investigation: COMPLETE
+date: 2026-05-21
+git_commit: (post-b36bbfd)
+
+investigation_targets: generic/241, generic/363, generic/736
+
+---
+finding: FUSE crash class does not reproduce on V11.3 build
+
+  generic/241 (dbench 4-client, 60s):   PASS on retest
+  generic/363 (fsx 100K ops, mmap):     PASS on retest
+  generic/736 (readdir-while-renames):  completes in ~260s (INFRA_TIMEOUT, not crash)
+
+---
+root_cause_analysis:
+
+  V11.1 241/363 failures: ENVIRONMENT ARTIFACT
+    Context: tests ran sequentially; test 208 (AIO stress) had timed out 2 tests
+    earlier. The 120s AIO stress run was killed with SIGKILL. libfuse3's AIO
+    threads may have survived the kill and kept /dev/fuse write handles open,
+    interfering with the next test's FUSE session setup or causing
+    leftover state on the filesystem image.
+    Evidence: both tests pass cleanly on isolated reruns with fresh environments.
+
+  V11.1 736 failure: TIMEOUT + ENVIRONMENT
+    Context: readdir-while-renames runs for ~260s on slim64fs (creates and renames
+    thousands of files in a large directory). The 120s test timeout triggers.
+    V11.1 exit code was 124 (SIGTERM) then 137 (SIGKILL), causing FUSE transport
+    to abort (the test cleanup rm -rf on a dead FUSE mount gives "Transport endpoint
+    is not connected"). This looks like a FUSE crash but is actually a killed test.
+    Evidence: standalone run with 300s timeout completes successfully (exit 0).
+
+  btrfs infinite readdir bug: does NOT apply to slim64fs
+    Test 736 is a regression test for btrfs commit 9b378f6ad48c.
+    slim64fs readdir uses simple index-based cookies (off = child_index + 2).
+    Concurrent renames change the sorted children array but the readdir index
+    always advances monotonically. Infinite loop is structurally impossible.
+    Evidence: test completes (exit 0) with sufficient timeout.
+
+---
+real_findings:
+  block_leak (baby_xfstests 090/091): pre-existing, not in V11 scope
+    s64_fs_inode_free_blocks() silently ignores free failures, leaking 5 blocks
+    per 200-file create/unlink cycle. Pre-dates V11 (fails on unmodified b36bbfd).
+    Tracked in docs/known_limitations.md.
+
+  mtime_ctime_rename (generic/309): FIXED in V11.3
+    s64_vfs_rename_disk() did not update parent directory timestamps.
+    Fixed by touch_dir_times() in all three rename success paths.
+
+---
+v11.4_verdict: No new FUSE crash class discovered.
+  V11.1 FUSE failures were test environment artifacts.
+  The only real slim64fs bug in V11.1 was generic/309 (fixed in V11.3).

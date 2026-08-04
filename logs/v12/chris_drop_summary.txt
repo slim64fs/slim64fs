@@ -1,0 +1,75 @@
+--- Chris Drop Run ---
+timestamp:   20260522-042252
+git_commit:  b36bbfd
+kernel:      6.17.0-29-generic
+windows:     W3 W4 W5 W6
+seeds:       3
+log_dir:     logs/v12/chris_drop_20260522-042252
+
+WINDOW   SEED   FSCK_EXIT    NAMESPACE    VERDICT    NOTES   
+W3       1      N/A          N/A          FAIL       mkfs    
+W3       2      N/A          N/A          FAIL       mkfs    
+W3       3      N/A          N/A          FAIL       mkfs    
+W4       1      N/A          N/A          FAIL       mkfs    
+W4       2      N/A          N/A          FAIL       mkfs    
+W4       3      N/A          N/A          FAIL       mkfs    
+W5       1      N/A          N/A          FAIL       mkfs    
+W5       2      N/A          N/A          FAIL       mkfs    
+W5       3      N/A          N/A          FAIL       mkfs    
+W6       1      N/A          N/A          FAIL       mkfs    
+W6       2      N/A          N/A          FAIL       mkfs    
+W6       3      N/A          N/A          FAIL       mkfs    
+
+overall_verdict: FAIL
+wall_clock_s:    7
+
+--- Chris Drop Run ---
+timestamp:   20260522-154055
+git_commit:  b36bbfd
+kernel:      6.17.0-29-generic
+windows:     W3 W4 W5 W6
+seeds:       3
+log_dir:     logs/v12/chris_drop_20260522-154055
+
+WINDOW   SEED   FSCK_EXIT    NAMESPACE    VERDICT    NOTES   
+W3       1      1            OK           PASS       ORPHAN(tolerated)
+W3       2      1            OK           PASS       ORPHAN(tolerated)
+W3       3      1            OK           PASS       ORPHAN(tolerated)
+W4       1      1            OK           PASS       ORPHAN(tolerated)
+W4       2      1            OK           PASS       ORPHAN(tolerated)
+W4       3      1            OK           PASS       ORPHAN(tolerated)
+W5       1      1            OK           PASS       ORPHAN(tolerated)
+W5       2      1            OK           PASS       ORPHAN(tolerated)
+W5       3      0            OK           PASS       clean   
+W6       1      0            OK           PASS       clean   
+W6       2      0            OK           PASS       clean   
+W6       3      0            OK           PASS       clean   
+
+overall_verdict: PASS
+wall_clock_s:    2569
+
+--- Chris Drop Run ---
+timestamp:   20260522-212917
+git_commit:  b36bbfd
+kernel:      6.17.0-29-generic
+windows:     W3 W4 W5 W6
+seeds:       3
+log_dir:     logs/v12/chris_drop_20260522-212917
+
+WINDOW   SEED   FSCK_EXIT    NAMESPACE    VERDICT    NOTES   
+W3       1      1            OK           PASS       ORPHAN(tolerated)
+W3       2      1            OK           PASS       ORPHAN(tolerated)
+W3       3      1            OK           PASS       ORPHAN(tolerated)
+W4       1      1            OK           PASS       ORPHAN(tolerated)
+W4       2      1            OK           PASS       ORPHAN(tolerated)
+W4       3      1            OK           PASS       ORPHAN(tolerated)
+W5       1      1            OK           PASS       ORPHAN(tolerated)
+W5       2      1            OK           PASS       ORPHAN(tolerated)
+W5       3      1            OK           PASS       ORPHAN(tolerated)
+W6       1      1            OK           PASS       ORPHAN(tolerated)
+W6       2      1            OK           PASS       ORPHAN(tolerated)
+W6       3      1            OK           PASS       ORPHAN(tolerated)
+
+overall_verdict: PASS
+wall_clock_s:    811
+

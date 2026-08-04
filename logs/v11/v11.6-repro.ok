@@ -1,0 +1,21 @@
+V11.6 — reproduction commands: COMPLETE
+date: 2026-05-21
+git_commit: (post-b36bbfd)
+
+repro_files: logs/v11/raw/fail-208.txt
+             logs/v11/raw/fail-241.txt
+             logs/v11/raw/fail-309.txt
+             logs/v11/raw/fail-363.txt
+             logs/v11/raw/fail-632.txt
+             logs/v11/raw/fail-736.txt
+
+summary:
+  208: INFRA_TIMEOUT — aio-dio binary not in package; test hits 120s limit
+       repro: ls /var/lib/xfstests/src/aio-dio-invalidate-failure (not found)
+  241: PASS on retest — was environment artifact (prior test SIGKILL residue)
+  309: FIXED in V11.3 — dir mtime/ctime not updated on rename; repro with sleep+mv+stat
+  363: PASS on retest — was environment artifact; 100K fsx ops now pass cleanly
+  632: INFRA_NAMESPACE — needs CAP_SYS_ADMIN; repro: unshare --mount (fails unprivileged)
+  736: INFRA_TIMEOUT — readdir-while-renames takes ~260s; 120s limit insufficient
+
+v11.6_status: COMPLETE

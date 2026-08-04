@@ -1,0 +1,18 @@
+.aider*
+bench/local.config
+
+# Build output (Makefile OUT and build_phase9.sh artifacts)
+/build/
+# Stray compiled binary in repo root
+/slim64
+# Compiled object/archive artifacts
+*.o
+*.a
+
+# Disk images (crash-test dumps, runtime mkfs targets) — never publish
+*.img
+
+# Editor / machine-local state
+.obsidian/
+.claude/scheduled_tasks.lock
+.claude/settings.local.json

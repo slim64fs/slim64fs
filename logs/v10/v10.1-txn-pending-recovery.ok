@@ -1,0 +1,38 @@
+V10.0 POSIX audit + V10.1 txn_block PENDING recovery: PASS
+date: 2026-05-20
+git_commit: 8296ab7
+kernel: 6.17.0-23-generic
+
+v10.0:
+  status: COMPLETE
+  deliverable: spec/slim64fs_v10.md §3 — all 11 debt rows classified
+  classifications:
+    hard_links:     Enshrine — EOPNOTSUPP by design (durability_contract.md §3.7)
+    xattr:          Enshrine — no handler, ENOSYS, by design
+    mmap:           Enshrine — write durability undefined (durability_contract.md §3.2)
+    O_DIRECT:       Enshrine — FUSE-layer limitation, not slim64fs bug
+    flock:          Enshrine — no handler, ENOSYS, by design
+    fallocate:      Enshrine — no handler, ENOSYS, by design
+    statfs:         Fix (test) — implementation exists, post-mutation accuracy unverified
+    atime:          Enshrine — noatime by design
+    nlink_dirs:     Fix (test) — implementation exists (s64_vfs.c:2230), needs test
+    txn_pending:    DONE (V10.1)
+    generic/035:    Enshrine — already documented in known_limitations.md
+
+v10.1:
+  status: COMPLETE
+  gap: s64_open_txn_classify() returned 0 for PENDING without clearing the block
+  fix: src/s64_fs.c — added writable param; clears txn_block on PENDING mount
+  key_insight: shadow restore (s64_recover_from_commit) already reverts bitmap+inode;
+               only missing piece was zeroing the stale PENDING block
+  new_files:
+    tools/s64_w7_txn_pending_test.c
+  updated_files:
+    src/s64_fs.c  (s64_open_txn_classify writable param + clear)
+    docs/durability_contract.md  (W7 added)
+    tools/baby_xfstests.sh  (test 095)
+    tools/build_phase9.sh  (s64_w7_txn_pending_test target)
+  test_result: baby_xfstests 095 PASS
+  ci_regression: v9_ci PASS (33s, all green)
+  w7_window: crash with txn_block PENDING → extent rolled back → inode reverts
+             to pre-append size → txn_block zeroed → fsck exit 0

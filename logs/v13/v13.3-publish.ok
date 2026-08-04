@@ -1,0 +1,52 @@
+V13.3 — Regression Suite + Publish
+date: 2026-05-27
+
+MILESTONES CLOSED:
+  V13.0: Debug logging cleanup — PASS
+    logs/v13/v13.0-debug-cleanup.ok
+  V13.1: Cross-dir rename crash harness — NOT REPRODUCED (valid close)
+    logs/v13/v13.1-crash-harness.nok
+  V13.2: Flush ordering reversal — NO-OP (bug not reproduced)
+  V13.3: Regression + docs + publish — this file
+
+REGRESSION:
+  ./tools/run_v9_ci.sh → PASS (36s)
+    Jay gate smoke: PASS
+    Chris gate dev:  PASS
+    build: PASS (includes slim64fs-fuse-crashinject)
+
+DOCS UPDATED:
+  docs/known_limitations.md — V13 findings section added:
+    Finding E (cross-dir rename crash): investigated, NOT REPRODUCED; shadow
+      inode table mechanism documented as the protection
+    Finding F (debug logging): V13.0 change documented
+  README.md — V13 closure note added under Physical Media section
+
+SOURCE CHANGES:
+  src/slim64_fuse.c:
+    - s64_readdir: removed s64_get_caller_info call; no /proc/<pid>/comm on readdir
+    - s64_unlink, s64_rmdir, s64_rename: both s64_get_caller_info() and fprintf gated behind getenv("S64_DEBUG_OPS")
+  src/s64_vfs.c:
+    - Cross-dir non-overwrite rename path (~line 2795): S64_CRASH_INJECT hook added
+    - Cross-dir overwrite rename path (~line 2731): S64_CRASH_INJECT hook added
+  tools/build_phase9.sh:
+    - slim64fs-fuse-crashinject target added (built with -DS64_CRASH_INJECT)
+
+NEW FILES:
+  tools/v13_crash_harness.sh — deterministic crash harness script
+  logs/v13/v13.0-debug-cleanup.ok
+  logs/v13/v13.1-crash-harness.nok (NOT REPRODUCED with full analysis)
+  logs/v13/v13.1-check.log
+  logs/v13/v13.3-publish.ok (this file)
+  audit/20260527_Grok_Claude_Reply.md
+  audit/20260527_Claude_Challenge_CrossDirRename.md
+  spec/slim64fs_v13.md
+
+V13 CLOSURE CRITERIA:
+  [x] V13.0 applied and CI passing
+  [x] V13.1 artifact present (NOT REPRODUCED — valid close per spec §5)
+  [x] V13.2 recorded as theoretical (not applied, bug not reproduced)
+  [x] V13.3 regression clean, docs updated, no new TBD entries in known_limitations.md
+  [x] logs/v13/v13.3-publish.ok committed
+
+verdict: CLOSED

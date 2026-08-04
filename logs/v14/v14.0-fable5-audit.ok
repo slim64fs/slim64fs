@@ -1,0 +1,83 @@
+V14.0 — Claude Fable 5 Pre-Publish Audit + Fixes
+date: 2026-06-11
+git_commit: 546add7 (post-patch)
+
+Scope: full read of all 21 src/ files (~8.5k LOC) before GitHub publication.
+Resolution ledger: spec/slim64fs_v14.md §Claude Fable 5 (8 findings: 6 fixed,
+2 not fixed with justification).
+
+Changes applied:
+
+src/s64_dirlog.c
+  - s64_dirlog_replay_dir: added 4096-block depth cap to the chain walk.
+    Closes the malformed-image hang: an in-range cycle of CRC-valid dirlog
+    blocks with used=0 previously looped forever, and replay runs BEFORE
+    s64_dirlog_chain_ok in s64_vfs_load_from_fs so the existing cap there
+    could not catch it. Exceeding the cap is treated as end-of-log (stale
+    chain), which the caller already repairs via the chain_ok path.
+    (Completes Opus 4.8 finding #5 / 45b2d0e, which capped the append-path
+    tail walk but missed the replay walk.)
+
+src/s64_fs.c
+  - s64_open_debugf: added __attribute__((format(printf, 1, 2))). The
+    hand-rolled varargs wrapper was invisible to -Wformat, which is how 11
+    format/argument mismatches survived a -Werror build.
+  - Fixed all mismatches the attribute then surfaced: uint32_t generation
+    was passed for %PRIu64 at 10 call sites (restore_shadow x3,
+    select_commit x1, recover x5) -> %PRIu32; uint64_t sb.magic was passed
+    for %08x in s64_fs_open -> %016 PRIx64. UB in varargs: garbage upper
+    bits on x86-64, argument slot misalignment on 32-bit ARM.
+  - s64_fs_format: block devices are now size-checked (lseek SEEK_END)
+    against the requested geometry; undersized device fails with ENOSPC
+    instead of writing past the device end. Regular-file path unchanged
+    (ftruncate already sizes it).
+
+src/s64_vfs.c
+  - s64_vfs_rename_disk rollback: a same-parent rename appends a complete
+    RENAME_FROM/RENAME_TO dirlog pair before mutating; rollback could not
+    unwrite it, so a crash before the next dir flush would replay a rename
+    the caller saw fail. rename_rollback now appends a reversing FROM/TO
+    pair, and a CREATE record restoring a displaced overwrite target when
+    its inode is still intact (gated by new target_cleanup_started flag).
+    Cross-parent renames need no compensation: their FROM/TO records land
+    in two different per-directory logs, and replay already reverts them
+    (dangling FROM removes nothing; TO without FROM is ignored).
+  - rename_rollback now saves/restores errno across rollback I/O so the
+    caller sees the original failure cause, not a rollback side effect.
+
+src/s64_txn.c
+  - Replaced raw host-endian struct memcpy with explicit field-wise LE
+    encode/decode (matching every other on-disk structure); CRC is now
+    computed over the serialized wire form. Byte-identical to the previous
+    encoding on little-endian hosts — existing images remain valid; the
+    format is now correct on big-endian hosts too.
+
+src/slim64_fuse.c
+  - s64_create / s64_mkdir: s64_vfs_chmod_disk return value is now
+    propagated instead of discarded; a failed mode application is reported
+    rather than silently ignored.
+
+docs/known_limitations.md
+  - V14 section added: truncate/non-append rewrite materializes the whole
+    file in RAM (enshrined, with rationale and bound).
+
+Not fixed (justified in ledger):
+  - Whole-file RAM materialization in truncate/rewrite path — enshrined,
+    documented; block-level truncate is a rewrite-path redesign.
+  - s64_create never sets fi->fh — duplicate of Opus 4.8 #3, previously
+    adjudicated won't-fix by design.
+
+Acceptance checks:
+  tools/build_phase9.sh (gcc -Wall -Wextra -Wpedantic -Wconversion
+    -Wcast-align -Werror): clean — format attribute now enforces every
+    s64_open_debugf call site at compile time ✓
+  make test: 7/7 PASS (crc32c, integrity, fsck, fsck_v6_2_1, salvage,
+    debug, bench) ✓
+  make verify (baby_xfstests): PASS 77 / FAIL 0 / SKIP 3 — matches the
+    pre-change baseline recorded in spec/slim64fs_v14.md ✓
+  /tmp/slim64fs-phase9/s64_phase7_test: phase7 smoke ok ✓
+  txn wire-format compatibility: LE serialization byte-identical to prior
+    memcpy layout (offsets 0/8/16/24/28/32/36, no padding, sizeof==64
+    static assert unchanged) ✓
+
+verdict: PASS

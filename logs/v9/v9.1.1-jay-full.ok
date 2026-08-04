@@ -1,0 +1,18 @@
+V9.1.1 Jay Full gate (tmpfs loopback): PASS
+date: 2026-05-18
+git_commit: 04f5f7a
+kernel: 6.17.0-23-generic
+wall_clock_s: 179
+
+files:                7500
+file_size:            1048576
+total_time:           69.104s
+p50_latency:          9.199ms
+p95_latency:          10.863ms
+p99_latency:          12.019ms   [PASS < 500ms]
+directory_size_delta: 187229     [PASS < 3MB]
+fsck_post_bench:      0
+fsck_post_cleanup:    0
+verdict:              PASS
+
+log_dir: logs/v9/jay_full_20260518-144134/

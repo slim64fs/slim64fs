@@ -1,0 +1,52 @@
+--- Chris Gate Run ---
+profile:           full
+timestamp:         20260521-222417
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --chris --profile full /tmp/slim64fs-chris-mnt
+log_dir:           logs/v12/chris_full_20260521-222417
+wall_clock_s:      171
+bench_exit:        N/A
+fsck_post_bench:   N/A
+verdict:           FAIL
+
+--- Chris Gate Run ---
+profile:           full
+timestamp:         20260522-041504
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --chris --profile full /tmp/slim64fs-chris-mnt
+log_dir:           logs/v12/chris_full_20260522-041504
+wall_clock_s:      310
+bench_exit:        4
+fsck_post_bench:   0
+verdict:           FAIL
+
+--- Chris Gate Run ---
+profile:           full
+timestamp:         20260522-153441
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --chris --profile full /tmp/slim64fs-chris-mnt
+log_dir:           logs/v12/chris_full_20260522-153441
+wall_clock_s:      374
+bench_exit:        4
+fsck_post_bench:   0
+verdict:           PASS
+
+--- Chris Gate Run ---
+profile:           full
+timestamp:         20260522-212658
+git_commit:        b36bbfd
+kernel:            6.17.0-29-generic
+mount_opts:        slim64fs-fuse FUSE raw block device (/dev/sdc1)
+command:           slim64fs-bench --chris --profile full /tmp/slim64fs-chris-mnt
+log_dir:           logs/v12/chris_full_20260522-212658
+wall_clock_s:      139
+bench_exit:        4
+fsck_post_bench:   0
+verdict:           PASS
+

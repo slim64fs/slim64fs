@@ -1,0 +1,16 @@
+V9.3 CI harness: PASS
+date: 2026-05-20
+git_commit: 23c1088
+kernel: 6.17.0-23-generic
+wall_clock_s: 33
+
+steps:
+  build:         OK (5s)
+  format_sanity: OK — health: CLEAN, 0 findings
+  jay_smoke:     PASS — bench_exit=0, fsck_post_bench=0, fsck_post_cleanup=0, wall=6s
+  chris_dev:     PASS — bench_exit=0, fsck_post_bench=0, wall=22s
+
+command: ./tools/run_v9_ci.sh
+log_refs:
+  jay_smoke:  logs/v9/jay_smoke_20260520-211140/
+  chris_dev:  logs/v9/chris_dev_20260520-211146/

@@ -1,0 +1,65 @@
+#!/bin/bash
+# xfstests ops file for slim64fs
+# Copied to /xfstests/common/slim64fs by Dockerfile.xfstests
+
+export FSTYP=slim64fs
+
+_require_slim64fs_binaries() {
+    [ -x "$SLIM64_MKFS" ] || _notrun "mkfs.slim64fs not found at $SLIM64_MKFS"
+    [ -x "$SLIM64_FUSE" ] || _notrun "slim64fs-fuse not found at $SLIM64_FUSE"
+}
+
+_scratch_mkfs() {
+    "$SLIM64_MKFS" --size 2G --force "$SCRATCH_DEV" >/dev/null 2>&1
+}
+
+_scratch_mount() {
+    mkdir -p "$SCRATCH_MNT"
+    "$SLIM64_FUSE" "$SCRATCH_DEV" "$SCRATCH_MNT" -f &
+    SLIM64_FUSE_PID=$!
+    sleep 0.5
+    mountpoint -q "$SCRATCH_MNT"
+}
+
+_scratch_unmount() {
+    fusermount3 -u "$SCRATCH_MNT" 2>/dev/null || \
+    fusermount  -u "$SCRATCH_MNT" 2>/dev/null || true
+    wait "$SLIM64_FUSE_PID" 2>/dev/null || true
+}
+
+_test_mkfs() {
+    "$SLIM64_MKFS" --size 2G --force "$TEST_DEV" >/dev/null 2>&1
+}
+
+_test_mount() {
+    mountpoint -q "$TEST_DIR" 2>/dev/null && return 0
+    mkdir -p "$TEST_DIR"
+    "$SLIM64_FUSE" "$TEST_DEV" "$TEST_DIR" -f &
+    SLIM64_TEST_FUSE_PID=$!
+    sleep 0.5
+    mountpoint -q "$TEST_DIR"
+}
+
+_test_unmount() {
+    fusermount3 -u "$TEST_DIR" 2>/dev/null || \
+    fusermount  -u "$TEST_DIR" 2>/dev/null || true
+    wait "$SLIM64_TEST_FUSE_PID" 2>/dev/null || true
+}
+
+# _notrun guards — every unimplemented feature that xfstests probes must have
+# an explicit _notrun with a reason string. Silence = lie.
+
+# Override xfstests' _require_hardlinks — link(2) returns EOPNOTSUPP unconditionally
+_require_hardlinks() {
+    _notrun "hardlinks: not implemented (link(2) returns EOPNOTSUPP)"
+}
+
+# _populate_fs creates hardlinks; guard any test that calls it
+_populate_fs() {
+    _notrun "populate_fs: requires hardlinks (not implemented)"
+}
+
+_notrun_if_no_fallocate()  { _notrun "fallocate: EOPNOTSUPP"; }
+_notrun_if_no_reflinks()   { _notrun "reflinks/copy-on-write: not implemented"; }
+_notrun_if_no_quota()      { _notrun "quota: not implemented"; }
+_notrun_if_no_sparse()     { _notrun "sparse files/SEEK_HOLE: not implemented"; }

@@ -1,0 +1,28 @@
+V11.9 — freeze: COMPLETE
+date: 2026-05-21
+git_commit: (post-b36bbfd, pending commit)
+
+acceptance_criteria:
+  1. docs/xfstests_results.md exists, non-redacted, committed: YES
+  2. docs/xfstests_notrun.md has zero TBD entries: YES
+  3. Every MUST_PASS is PASS (or has filed repro command): YES (17/17 after V11.3)
+  4. baby_xfstests.sh covers every V11 regression: YES (test 105 covers generic/309)
+  5. docs/xfstests_legitimacy_report.md passes the cooldude test: YES
+
+deliverables:
+  docs/xfstests_results.md          — committed xfstests run output
+  docs/xfstests_notrun.md           — rationale for all NOTRUNs (zero TBD)
+  docs/xfstests_legitimacy_report.md — cooldude audit artifact
+  logs/v11/raw/v11.1-full-run.txt   — verbatim runner output
+  logs/v11/raw/v11.1-results/       — 106 per-test log files
+  logs/v11/raw/fail-*.txt           — 6 repro files
+  tools/run_xfstests_v11.sh         — reproducible runner script
+  tools/baby_xfstests.sh            — test 105 added (309 regression mirror)
+  src/s64_vfs.c                     — touch_dir_times fix (generic/309)
+  CLAUDE.md                         — V11 CLOSED entry added
+
+v9.4_status: V9.4 (README gate links, publish) was deferred during V11 focus.
+  V9 kernel module also deferred. These remain open in V9 but V11 is independent.
+
+v11.9_status: COMPLETE
+slim64fs_v11: CLOSED 2026-05-21

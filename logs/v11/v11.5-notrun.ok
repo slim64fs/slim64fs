@@ -1,0 +1,27 @@
+V11.5 — ENSHRINED_SKIP rationale: COMPLETE
+date: 2026-05-21
+git_commit: b36bbfd
+artifact: docs/xfstests_notrun.md
+
+tbd_entries: 0
+total_generic_tests: 791
+
+buckets:
+  ENSHRINED_SKIP: ~139 tests (sparse, xattr, fallocate, hardlinks, flock, mmap,
+                               ioctl, copy_file_range, reflink/CoW/io_uring,
+                               renameat2 variants, FUSE identity gap)
+  INFRA_SKIP:     ~652 tests (scratch, blkdev/dm, fsgqa user, AIO binary,
+                               dbtest, mknod, mount namespace, sector size,
+                               insufficient space, root/sysctl/hugepages)
+  GENUINE_CANDIDATE: 71 tests (ran in V11.1)
+
+enshrined_policy:
+  Every ENSHRINED_SKIP references a design decision with a rationale in
+  docs/known_limitations.md or spec/slim64fs_v10.md §3.
+  ENSHRINED = "we know about this; it is intentional; cooldude can audit it."
+
+infra_policy:
+  INFRA_SKIP = test environment constraint, not slim64fs limitation.
+  Making these run would require changing test infra, not slim64fs code.
+
+v11.5_status: COMPLETE

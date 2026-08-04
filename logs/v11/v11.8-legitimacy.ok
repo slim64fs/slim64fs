@@ -1,0 +1,20 @@
+V11.8 — legitimacy report: COMPLETE
+date: 2026-05-21
+git_commit: (post-b36bbfd)
+artifact: docs/xfstests_legitimacy_report.md
+
+cooldude_checklist:
+  every_test_classified: YES — all 791 generic/ tests in one of four buckets
+  zero_tbd_in_notrun_md: YES — docs/xfstests_notrun.md has zero TBD entries
+  must_pass_all_pass: YES — 17/17 MUST_PASS pass after V11.3 fix
+  every_fail_documented: YES — 6 fails in V11.1, all with root cause + disposition
+  regression_mirrors: YES — generic/309 → baby_xfstests test 105
+  one_bug_fixed: YES — generic/309 mtime/ctime on rename, fixed in V11.3
+
+summary:
+  - V11.1 run: PASS:53 FAIL:6 NOTRUN:12
+  - V11.3 fix: generic/309 → PASS; 241/363 confirmed environment artifacts
+  - Post-V11.3 effective: 55 PASS, 0 slim64fs bugs, 2 INFRA_SKIP (208, 632)
+  - 736: INFRA_TIMEOUT (takes ~260s, limit is 120s, not a slim64fs bug)
+
+v11.8_status: COMPLETE

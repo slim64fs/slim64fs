@@ -1,0 +1,32 @@
+V11.3 — semantic fixes: COMPLETE
+date: 2026-05-21
+git_commit: (post-b36bbfd, uncommitted)
+
+fixes:
+  - generic/309: directory mtime/ctime not updated on rename — FIXED
+
+---
+fix_309:
+  symptom: "mtime not updated" / "ctime not updated" after directory rename
+  test: generic/309 — mv testfile_src testdir/testfile (cross-directory overwrite rename)
+  root_cause: s64_vfs_rename_disk() updated directory entries (via mark_dir_dirty /
+    maybe_flush_dir) but never wrote updated mtime_sec/ctime_sec to the parent
+    directory inodes on disk.
+  fix: added touch_dir_times(fs, parent) helper (reads disk inode, updates
+    mtime_sec=ctime_sec=now, writes back) called before each return 0 in all
+    three rename success paths:
+      - same-parent rename: touch from_parent
+      - cross-parent + overwrite: touch from_parent + to_parent
+      - cross-parent no overwrite: touch from_parent + to_parent
+  file: src/s64_vfs.c
+  verification:
+    - manual: mtime1 != mtime2 and ctime1 != ctime2 after cross-dir overwrite rename ✓
+    - xfstests generic/309: PASS (exit 0) ✓
+
+POSIX requirement (satisfied by fix):
+  - rename(from, to) MUST update the mtime and ctime of the directory containing
+    the old entry (from_parent) and the directory containing the new entry (to_parent)
+  - from_parent mtime/ctime: updated (entry removed)
+  - to_parent mtime/ctime: updated (entry added or overwritten)
+
+fuse_crash_class (241, 363, 736): see v11.4-recovery.ok for investigation

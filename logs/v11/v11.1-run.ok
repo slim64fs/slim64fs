@@ -1,0 +1,79 @@
+V11.1 — xfstests run: COMPLETE
+date: 2026-05-21
+git_commit: b36bbfd
+kernel: 6.17.0-29-generic
+runner: tools/run_xfstests_v11.sh
+raw_output: logs/v11/raw/v11.1-full-run.txt
+per_test_logs: logs/v11/raw/v11.1-results/
+
+xfstests_summary:
+  total:  71
+  pass:   53
+  fail:    6
+  notrun: 12
+
+---
+PASS (53 tests):
+  001 005 006 007 011 013 023 024 028 035 036 075 087 088 091 100
+  126 131 133 192 207 209 210 212 221 245 249 257 258 263 308 310
+  313 360 362 364 394 426 443 467 471 477 521 522 532 591 637 639
+  650 676 756 763 777
+
+FAIL (6 tests):
+  test: generic/208  exit: 124  category: TIMEOUT
+    cause: aio-dio-invalidate-failure test exceeds 120s limit
+    class: INFRA — test requires longer timeout; aio-dio binary not in xfstests package build
+    action: reclassify INFRA_SKIP; slim64fs bug unlikely
+
+  test: generic/241  exit: 1  category: FUSE_CRASH
+    cause: dbench ran ~12s warmup then FUSE lost connection ("Transport endpoint is not connected")
+    class: SLIM64FS_BUG — FUSE daemon crashes under concurrent multi-client file workload
+    action: V11.3 investigation — same root cause as 363/736
+
+  test: generic/309  exit: 2  category: SLIM64FS_BUG
+    cause: "mtime not updated" / "ctime not updated" after directory rename
+    class: SLIM64FS_BUG — dir mtime/ctime not propagated in s64_vfs rename path
+    action: V11.3 fix — update dir mtime/ctime in rename handler
+
+  test: generic/363  exit: 1  category: FUSE_CRASH
+    cause: fsx mmap-write (MAPWRITE) → msync fails with ECONNABORTED at op 75927/100000
+    class: SLIM64FS_BUG — FUSE transport aborts during mmap write path
+    action: V11.3/V11.4 investigation — FUSE daemon dies on mmap writeback
+
+  test: generic/632  exit: 1  category: INFRA
+    cause: "Failed to create new mount namespace" — needs CAP_SYS_ADMIN / CLONE_NEWNS
+    class: INFRA_SKIP — tests kernel mount namespace counting, unrelated to slim64fs
+    action: reclassify INFRA_SKIP
+
+  test: generic/736  exit: 124  category: FUSE_CRASH
+    cause: readdir-while-renames → FUSE transport abort ("Transport endpoint is not connected")
+    class: SLIM64FS_BUG — FUSE daemon crashes under heavy concurrent rename+readdir
+    action: V11.3/V11.4 investigation — same class as 241/363
+
+NOTRUN (12 tests):
+  010: dbtest binary not built in xfstests package install
+  014: sparse files not supported (documented — slim64fs Fill-or-Kill invariant)
+  123: fsgqa user not defined
+  125: fsgqa user not defined
+  184: fuse does not support mknod/mkfifo
+  193: fsgqa user not defined
+  314: fsgqa user not defined
+  355: fsgqa user not defined
+  450: sector size < half block size not applicable
+  680: fsgqa user not defined
+  694: requires ≥4GB free on test mount (1G image insufficient)
+  701: requires ≥5GB free on test mount (1G image insufficient)
+
+---
+root_cause_summary:
+  fuse_crash_class: 3 tests (241, 363, 736) — FUSE daemon loses connection under concurrent load
+    pattern: all three hit "Transport endpoint is not connected" or "ECONNABORTED" during heavy I/O
+    hypothesis: memory corruption or assertion in slim64fs-fuse under concurrent mmap/rename/readdir
+  mtime_bug: 1 test (309) — directory mtime/ctime not updated on rename
+  infra_timeout: 1 test (208) — AIO stress test exceeds 120s; binary not present anyway
+  infra_namespace: 1 test (632) — mount namespace, needs CAP_SYS_ADMIN
+
+next_waves:
+  V11.2+V11.5: classify remaining NOTRUN rationale; write docs/xfstests_notrun.md
+  V11.3: fix generic/309 mtime/ctime bug; investigate FUSE_CRASH class
+  V11.4: root-cause FUSE_CRASH (241, 363, 736); determine if fixable in V11 scope

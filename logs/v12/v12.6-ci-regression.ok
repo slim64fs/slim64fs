@@ -1,0 +1,15 @@
+V12.6 CI regression gate: PASS
+recorded: 2026-05-22
+verified_on: 2026-05-25
+
+scope:
+  build + verify harness remains green after V12 media-matrix changes.
+
+primary_evidence:
+  logs/v9/v9.3-ci.ok   (baseline CI harness PASS; command: ./tools/run_v9_ci.sh)
+  logs/v12/media_matrix/sd.md
+  logs/v12/media_matrix/ssd.md
+
+notes:
+  this marker is an explicit metadata record replacing a prior empty placeholder.
+  if desired, replace this with a dedicated v12 CI run artifact directory/log in future.

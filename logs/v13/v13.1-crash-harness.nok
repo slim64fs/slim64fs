@@ -1,0 +1,64 @@
+V13.1 — Cross-Directory Rename Crash Harness
+date: 2026-05-27
+verdict: NOT_REPRODUCED
+src_has_file: 1
+dst_has_file: 0
+mv_rc: 1 (EIO — FUSE daemon aborted)
+check_rc: 0 (WARNINGS only — dirty primary bitmap/inode table; shadow valid)
+mechanism: dst pre-populated with 63 dummies to trigger dir_dirty_ops=64 flush during rename
+
+HARNESS OUTCOME:
+  Crash hook fired correctly ([crash-inject] aborting after to_parent flush).
+  file.txt appeared at /src/ ONLY. Finding E is NOT REPRODUCIBLE.
+
+WHY THE DUPLICATE CANNOT APPEAR:
+
+The dual-slot shadow/primary inode table mechanism prevents the namespace
+duplicate from being visible on recovery, regardless of flush ordering.
+
+Sequence on crash:
+  1. maybe_flush_dir(to_parent) fires (dir_dirty_ops = 64 from 63 dummies + rename).
+  2. s64_vfs_flush_dir_to_disk writes /dst/ directory block (with file.txt) to
+     new data blocks on disk.
+  3. s64_fs_write_inode updates /dst/ inode in the PRIMARY inode table with
+     the new first_block pointer.
+  4. abort() fires.
+
+Recovery (s64_vfs_load_from_fs):
+  - Primary inode table is dirty (slim64fs-check: DIRTY_INODE_TABLE, shadow valid).
+  - Recovery uses the SHADOW inode table (last checkpoint = setup fsync).
+  - Shadow has /dst/ (ino=3) with OLD first_block → OLD empty directory.
+  - Shadow does NOT have the 63 dummy inodes (5-67) — created after fsync.
+  - s64_dirlog_replay_cb_apply line 1177: if (!child) return 0 — records for
+    non-shadow inodes are silently skipped.
+  - /dst/ dirlog: 63 CREATEs (skipped) + RENAME_TO (ignored, no FROM in ctx).
+  - /dst/ recovers as EMPTY.
+  - /src/ dirlog: RENAME_FROM → pending, never consumed → file.txt STAYS.
+  - Result: file at source only (safe rollback).
+
+CRASH WINDOW ANALYSIS (updated):
+
+  Crash point                             Outcome
+  ------------------------------------    ----------------------------------------
+  Before any op                           File at source (correct)
+  After dirlog appends, before flush      File at source (shadow rollback)
+  After maybe_flush_dir(to_parent)        File at source (shadow doesn't see new
+    [this is the tested window]           /dst/ directory block)
+  After checkpoint flush, before shadow   File at source (shadow atomic swap)
+  After shadow sync (checkpoint done)     File at destination (correct)
+
+THE PROTECTION MECHANISM:
+  The dual-slot shadow commit (s64_fs_checkpoint) provides crash safety.
+  The flush ordering concern at the rename level is real but cannot produce
+  a visible namespace duplicate because recovery always uses the shadow inode
+  table. Finding E's analysis was correct at the dirlog level but did not
+  account for the shadow recovery path.
+
+DISPOSITION:
+  V13.2 (flush ordering reversal) is a NO-OP. Bug not reproduced.
+  Harness retained as regression artifact. If shadow mechanism is ever
+  weakened or removed, re-run this harness to verify safety.
+
+REGRESSION EXPECTATION:
+  Expected outcome: NOT_REPRODUCED (file at source only).
+  Any change to this outcome warrants immediate investigation.
