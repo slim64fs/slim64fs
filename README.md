@@ -1,6 +1,8 @@
 # Slim64FS
 
-**A crash-safe filesystem for removable flash media.**  
+**An open-source Linux filesystem for removable flash media, USB drives, SD cards, and camera storage.**
+
+Slim64FS is an MIT-licensed FUSE filesystem with CRC32C data and metadata checksums, checkpoint recovery, and nanosecond timestamps on V9.3 images. Call `fsync()` for durability. Keep independent backups and review the [known limitations](docs/known_limitations.md).
 Built for photographers and videographers who cannot afford to lose a shot.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -24,14 +26,14 @@ Slim64FS was built to replace hope and prayer with evidence.
 
 | Property | Slim64FS | FAT32 | exFAT | ext2 |
 |---|---|---|---|---|
-| Crash-safe (power-loss proof) | ✅ | ❌ | ❌ | ❌ |
+| Checkpoint recovery (tested process crashes) | ✅ | ❌ | ❌ | ❌ |
 | CRC32C on all metadata | ✅ | ❌ | ❌ | optional |
 | Dual-slot atomic commit | ✅ | ❌ | ❌ | ❌ |
 | Named, tested crash windows | ✅ | ❌ | ❌ | ❌ |
 | Symbolic links | ✅ | ❌ | ❌ | ✅ |
 | Files > 4 GiB | ✅ | ❌ | ✅ | ✅ |
-| Max volume size | 8 EiB | 2 TiB | 128 PiB | 32 TiB |
-| License | MIT | — | ⚠️ patents | GPL v2 |
+| Theoretical volume ceiling | <8 EiB | ~2 TiB | ~128 PiB | ~16 TiB |
+| Linux implementation license | MIT | GPL | GPL | GPL |
 
 **What it does not provide:** hard links, ACLs, xattrs, fallocate, compression, encryption. These are deliberate omissions — not missing features. Camera workloads do not use them.
 
@@ -48,7 +50,7 @@ Slim64FS uses **anticipatory sequencing** instead of a journal. Every write orde
 | W5 | `dirlog_head_block` zeroed on disk **before** freeing the block — non-negotiable |
 | W6 | New dirlog block written before preceding block's `used` count is updated |
 
-Power loss at any crash window leaves the filesystem in a recoverable state. fsck classifies every possible outcome. Nothing is silent. Nothing is hidden.
+The crash matrix tests process interruptions at defined points. Physical power loss and storage hardware behavior require separate testing.
 
 The durability model is documented in [`docs/durability_contract.md`](docs/durability_contract.md).
 
