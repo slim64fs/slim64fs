@@ -14,9 +14,6 @@
 #include "s64_extent_map.h"
 #include "s64_fs.h"
 
-extern int s64_dirent_validate_record(const uint8_t *block, size_t block_size, size_t offset,
-                                      uint16_t reclen, uint16_t namelen, uint8_t type);
-
 typedef enum {
     S64CHK_CLEAN = 0,
     S64CHK_WARNING = 1,
@@ -172,7 +169,7 @@ static int read_super_from_fd(int fd, s64_super *sb, s64chk_findings *f) {
         (void)findings_pushf(f, S64CHK_CORRUPT, 0, 0, "BAD_SUPER_MAGIC",
                              "superblock magic mismatch: 0x%llx", sb->magic, 0);
     }
-    if (sb->version != S64_SUPER_VERSION) {
+    if (!s64_version_supported(sb->version)) {
         (void)findings_pushf(f, S64CHK_CORRUPT, 0, 0, "BAD_SUPER_VERSION",
                              "superblock version mismatch: 0x%llx", sb->version, 0);
     }
@@ -216,7 +213,7 @@ static int read_super_from_fd(int fd, s64_super *sb, s64chk_findings *f) {
     return 0;
 }
 
-static int load_commit_slot(int fd, uint64_t blockno, int slot, s64chk_commit_slot *out,
+static int load_commit_slot(int fd, uint32_t version, uint64_t blockno, int slot, s64chk_commit_slot *out,
                             s64chk_findings *f) {
     uint8_t raw[S64_BLOCK_SIZE];
     memset(out, 0, sizeof(*out));
@@ -244,7 +241,7 @@ static int load_commit_slot(int fd, uint64_t blockno, int slot, s64chk_commit_sl
         return 0;
     }
 
-    if (c.magic != S64_COMMIT_MAGIC || c.version != S64_SUPER_VERSION) {
+    if (c.magic != S64_COMMIT_MAGIC || c.version != version) {
         char msg[256];
         snprintf(msg, sizeof(msg), "commit slot %c magic/version invalid", slot == 0 ? 'A' : 'B');
         (void)findings_push(f, S64CHK_CORRUPT, 0, blockno, "BAD_COMMIT_HEADER", msg);
@@ -308,12 +305,8 @@ static int verify_metadata_crc_coherence(int fd, const s64_super *sb,
                                          s64chk_findings *f) {
     if (!chosen) return 0;
 
-    if (chosen->commit.generation != sb->generation) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "generation mismatch (super=%u commit=%u)",
-                 (unsigned)sb->generation, (unsigned)chosen->commit.generation);
-        (void)findings_push(f, S64CHK_CORRUPT, 0, chosen->blockno, "GEN_MISMATCH", msg);
-    }
+    /* No generation cross-check: the superblock generation is advisory and
+     * frozen at format since V14.2; the commit records are authoritative. */
 
     {
         size_t bitmap_len = (size_t)sb->bitmap_blocks * S64_BLOCK_SIZE;
@@ -433,8 +426,8 @@ static int run_verify_mode(const char *path, s64chk_findings *f) {
 
     s64chk_commit_slot slot_a;
     s64chk_commit_slot slot_b;
-    if (load_commit_slot(fs.fd, block_a, 0, &slot_a, f) != 0 ||
-        load_commit_slot(fs.fd, block_b, 1, &slot_b, f) != 0) {
+    if (load_commit_slot(fs.fd, sb.version, block_a, 0, &slot_a, f) != 0 ||
+        load_commit_slot(fs.fd, sb.version, block_b, 1, &slot_b, f) != 0) {
         s64_fs_close(&fs);
         return -1;
     }
@@ -596,8 +589,8 @@ static int run_full_scan_mode(const char *path, s64chk_findings *f) {
         }
         s64chk_commit_slot slot_a;
         s64chk_commit_slot slot_b;
-        if (load_commit_slot(fs.fd, block_a, 0, &slot_a, f) != 0 ||
-            load_commit_slot(fs.fd, block_b, 1, &slot_b, f) != 0) {
+        if (load_commit_slot(fs.fd, sb.version, block_a, 0, &slot_a, f) != 0 ||
+            load_commit_slot(fs.fd, sb.version, block_b, 1, &slot_b, f) != 0) {
             s64_fs_close(&fs);
             return -1;
         }

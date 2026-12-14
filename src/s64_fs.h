@@ -12,7 +12,13 @@
 #define S64_BLOCK_DATA_SIZE  (S64_BLOCK_SIZE - S64_BLOCK_HDR_SIZE)
 #define S64_COMMIT_MAGIC 0x533634434D543100ULL
 #define S64_SUPER_MAGIC 0x534C363446533100ULL
-#define S64_SUPER_VERSION 0x00090002u
+#define S64_VERSION_SECONDS 0x00090002u
+#define S64_SUPER_VERSION   0x00090003u
+
+static inline int s64_version_supported(uint32_t version) {
+    return version == S64_VERSION_SECONDS || version == S64_SUPER_VERSION;
+}
+
 #define S64_INODE_SIZE 128u
 #define S64_INODES_PER_BLOCK (S64_BLOCK_SIZE / S64_INODE_SIZE)
 #define S64_NAME_MAX 255u
@@ -83,6 +89,13 @@ typedef struct s64_fs {
      * transition instead of a full popcount rescan on every statfs. */
     uint64_t free_blocks_cache;
     int free_blocks_cache_valid;
+    /* Blocks freed since the last checkpoint (one bit per block, parallel to
+     * bitmap_cache). The committed state may still reference them, so the
+     * allocator treats them as busy until the next checkpoint publishes;
+     * reusing them earlier lets a crash restore an inode that points at
+     * another file's data. Not counted in free_blocks_cache until released. */
+    uint8_t *pending_free;
+    uint64_t pending_free_count;
     uint8_t inode_blk_cache[S64_BLOCK_SIZE];
     uint64_t inode_blk_cache_no;
     int inode_blk_cache_valid;
@@ -108,9 +121,17 @@ typedef struct s64_disk_inode {
      * - regular file inodes: extent-map encoder/decoder owns this region
      * - directory inodes: reserved[0..7] stores dirlog_head_block (LE)
      */
-    uint8_t reserved[S64_INODE_SIZE - 2u - 2u - 4u - 4u - 8u - 8u - 8u - 8u - 8u];
+    uint8_t reserved[64];
+    uint32_t atime_nsec;
+    uint32_t mtime_nsec;
+    uint32_t ctime_nsec;
 } s64_disk_inode;
 #pragma pack(pop)
+
+_Static_assert(offsetof(s64_disk_inode, atime_nsec) == 116, "inode timestamp offset");
+
+enum s64_stamp { S64_CHANGE, S64_MODIFY, S64_CREATE };
+void s64_inode_stamp(s64_disk_inode *din, enum s64_stamp kind);
 
 typedef struct s64_disk_dirent {
     uint64_t ino;

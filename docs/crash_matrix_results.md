@@ -5,9 +5,16 @@ aliases: [Crash Matrix, V8.2 Crash Matrix]
 
 # Slim64FS Crash Matrix Results
 
-> Generated: 2026-05-16 04:38 UTC  
+> Generated: 2026-09-24 15:53 UTC  
 > Iterations per cell: 10  
 > Total: 310 passed, 0 failed  
+
+> Re-run on V14.2 (commit after `fd07df6`, with the July O5 fix). Versus the
+> V8.2 run of 2026-05-16 the only change is `unlink` pre-fsync/no-fsync:
+> PASS+WARN (WARN_C1: primary dirty, shadow valid) instead of PASS. The
+> pre-V14.2 build `d84fcfd` gives the identical 10/10 PASS+WARN, so the
+> change predates V14.2; it is the correct class for a crash after an
+> uncommitted create+unlink.
 
 ## Summary Table
 
@@ -18,7 +25,7 @@ aliases: [Crash Matrix, V8.2 Crash Matrix]
 | mkdir | 🟨 PASS+WARN 10/10 | ✅ PASS 10/10 | N/A | 🟨 PASS+WARN 10/10 |
 | rename | 🟨 PASS+WARN 10/10 | ✅ PASS 10/10 | N/A | 🟨 PASS+WARN 10/10 |
 | rename-cross | 🟨 PASS+WARN 10/10 | ✅ PASS 10/10 | N/A | 🟨 PASS+WARN 10/10 |
-| unlink | ✅ PASS 10/10 | ✅ PASS 10/10 | N/A | ✅ PASS 10/10 |
+| unlink | 🟨 PASS+WARN 10/10 | ✅ PASS 10/10 | N/A | 🟨 PASS+WARN 10/10 |
 | rmdir | 🟨 PASS+WARN 10/10 | ✅ PASS 10/10 | N/A | 🟨 PASS+WARN 10/10 |
 | truncate-shrink | 🟨 PASS+WARN 10/10 | ✅ PASS 10/10 | N/A | 🟨 PASS+WARN 10/10 |
 | truncate-grow | 🟨 PASS+WARN 10/10 | ✅ PASS 10/10 | N/A | 🟨 PASS+WARN 10/10 |
@@ -44,9 +51,9 @@ aliases: [Crash Matrix, V8.2 Crash Matrix]
 | rename-cross | pre-fsync | 10 | 0 |
 | rename-cross | post-fsync | 0 | 0 |
 | rename-cross | no-fsync | 10 | 0 |
-| unlink | pre-fsync | 0 | 0 |
+| unlink | pre-fsync | 10 | 0 |
 | unlink | post-fsync | 0 | 0 |
-| unlink | no-fsync | 0 | 0 |
+| unlink | no-fsync | 10 | 0 |
 | rmdir | pre-fsync | 10 | 0 |
 | rmdir | post-fsync | 0 | 0 |
 | rmdir | no-fsync | 10 | 0 |
@@ -362,16 +369,16 @@ rename-cross/no-fsync: 10 passed, 0 failed of 10
 ### unlink / pre-fsync
 
 ```
-[PASS] unlink/pre-fsync  iter=001
-[PASS] unlink/pre-fsync  iter=002
-[PASS] unlink/pre-fsync  iter=003
-[PASS] unlink/pre-fsync  iter=004
-[PASS] unlink/pre-fsync  iter=005
-[PASS] unlink/pre-fsync  iter=006
-[PASS] unlink/pre-fsync  iter=007
-[PASS] unlink/pre-fsync  iter=008
-[PASS] unlink/pre-fsync  iter=009
-[PASS] unlink/pre-fsync  iter=010
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=001
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=002
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=003
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=004
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=005
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=006
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=007
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=008
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=009
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/pre-fsync  iter=010
 
 unlink/pre-fsync: 10 passed, 0 failed of 10
 ```
@@ -402,16 +409,16 @@ unlink/post-fsync: 10 passed, 0 failed of 10
 ### unlink / no-fsync
 
 ```
-[PASS] unlink/no-fsync  iter=001
-[PASS] unlink/no-fsync  iter=002
-[PASS] unlink/no-fsync  iter=003
-[PASS] unlink/no-fsync  iter=004
-[PASS] unlink/no-fsync  iter=005
-[PASS] unlink/no-fsync  iter=006
-[PASS] unlink/no-fsync  iter=007
-[PASS] unlink/no-fsync  iter=008
-[PASS] unlink/no-fsync  iter=009
-[PASS] unlink/no-fsync  iter=010
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=001
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=002
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=003
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=004
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=005
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=006
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=007
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=008
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=009
+[PASS:WARN_C1_RECOVERABLE_DIRTY_PRIMARY] unlink/no-fsync  iter=010
 
 unlink/no-fsync: 10 passed, 0 failed of 10
 ```
@@ -643,11 +650,3 @@ mixed/post-fsync: 10 passed, 0 failed of 10
 
 mixed/no-fsync: 10 passed, 0 failed of 10
 ```
-
----
-
-## See Also
-- [[durability_contract|Durability Contract]] — contract this matrix tests
-- [[durability_semantics_classification_v8|Semantics Classification]] — semantic analysis of these results
-- [[v8_archaeology_retrospective|V8 Retrospective]] — retrospective built on this evidence
-- [[corruption_taxonomy|Corruption Taxonomy]] — taxonomy used to classify findings

@@ -28,13 +28,14 @@
  *
  * Option A integration:
  * - sync()/fsync() => metadata checkpoint boundary (durability line moves here)
- * - unmount does NOT implicitly checkpoint (keeps semantics explicit)
+ * - clean unmount attempts a final checkpoint
  */
 
 typedef struct s64_ctx {
     s64_fs  fs;
     s64_vfs vfs;
     const char *img_path;
+    int debug_ops_enabled; /* Read-only after fuse_main starts workers. */
     pthread_mutex_t lock;
 } s64_ctx;
 
@@ -48,14 +49,6 @@ static inline s64_ctx *CTX(void) {
 
 static void s64_log(const char *msg) {
     S64_DBG("%s\n", msg);
-}
-
-/* Cached like s64_debug_enabled(): keeps getenv off the per-op path and the
- * flag stable for the mount's lifetime. */
-static int s64_debug_ops_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) cached = (getenv("S64_DEBUG_OPS") != NULL) ? 1 : 0;
-    return cached;
 }
 
 static void s64_get_caller_info(pid_t caller_pid, char *comm, size_t comm_sz) {
@@ -96,14 +89,17 @@ static int s64_checkpoint_now(s64_ctx *ctx, const char *why) {
     (void)why;
 #endif
 
-    /* >>> CHANGE THIS NAME IF YOUR API DIFFERS <<< */
+    /* Dirlog blocks are crash-recovery scaffolding for directories that are
+     * flushed by now. Discard them BEFORE the snapshot so the commit covers the
+     * truncation: truncating afterwards left the primary differing from the
+     * commit, so every mount (even after a clean unmount) ran shadow restore
+     * and resurrected the chains. The freed blocks stay unallocatable until
+     * this checkpoint publishes. */
+    if (s64_vfs_truncate_all_dirlogs(&ctx->vfs, &ctx->fs) != 0)
+        return s64_errno_result();
     int rc = s64_fs_checkpoint(&ctx->fs);
 
     if (rc == 0) {
-        /* Dirlog blocks are crash-recovery scaffolding. Once the checkpoint
-         * commits, the on-disk state is authoritative and the dirlog is safe
-         * to discard. Free them now so statfs reflects accurate free counts. */
-        s64_vfs_truncate_all_dirlogs(&ctx->vfs, &ctx->fs);
 #if S64_CHECKPOINT_LOG
         S64_DBG("[s64] checkpoint: ok (%s)\n", why ? why : "unknown");
 #endif
@@ -118,6 +114,20 @@ static int s64_checkpoint_now(s64_ctx *ctx, const char *why) {
 
 static int s64_errno_result(void) {
     return errno ? -errno : -EIO;
+}
+
+/* Frees wait for the next checkpoint (the committed state may still reference
+ * the blocks). When an allocation hits ENOSPC while frees are pending, publish
+ * a checkpoint to release them; returns 1 if the caller should retry once. */
+static int s64_reclaim_on_enospc(s64_ctx *ctx) {
+    if (errno != ENOSPC || ctx->fs.pending_free_count == 0) return 0;
+    if (s64_vfs_flush_all_dirty_dirs(&ctx->vfs, &ctx->fs) != 0 ||
+        s64_vfs_has_dirty_dirs(&ctx->vfs) ||
+        s64_checkpoint_now(ctx, "enospc") != 0) {
+        errno = ENOSPC;
+        return 0;
+    }
+    return 1;
 }
 
 /* ---- FUSE callbacks ---- */
@@ -147,25 +157,31 @@ static int s64_getattr(const char *path, struct stat *st, struct fuse_file_info 
     return rc;
 }
 
-typedef struct { void *buf; fuse_fill_dir_t filler; } s64_readdir_at_adapter;
+typedef struct { void *buf; fuse_fill_dir_t filler; int full; } s64_readdir_at_adapter;
 
 static int s64_readdir_at_cb(const char *name, const struct stat *st,
                               off_t next_off, void *user) {
     s64_readdir_at_adapter *a = (s64_readdir_at_adapter *)user;
-    return a->filler(a->buf, name, st, next_off, 0);
+    /* libfuse buffers the complete listing when all cookies are zero.
+     * Array indices would skip entries if an earlier name disappeared. */
+    (void)next_off;
+    a->full = a->filler(a->buf, name, st, 0, 0);
+    return a->full;
 }
 
 static int s64_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
                        off_t offset, struct fuse_file_info *fi,
                        enum fuse_readdir_flags flags) {
     (void)flags;
+    (void)offset;
     s64_readdir_at_adapter adapter = { .buf = buf, .filler = filler };
     uint64_t fh_ino = (fi && fi->fh) ? (uint64_t)fi->fh : 0;
     s64_ctx *ctx = CTX();
     pthread_mutex_lock(&ctx->lock);
-    int rc = s64_vfs_readdir_offset(&ctx->vfs, path, fh_ino, offset,
+    int rc = s64_vfs_readdir_offset(&ctx->vfs, path, fh_ino, 0,
                                      s64_readdir_at_cb, &adapter);
     pthread_mutex_unlock(&ctx->lock);
+    if (adapter.full) return -ENOMEM;
     return rc ? s64_errno_result() : 0;
 }
 
@@ -211,6 +227,9 @@ static int s64_write(const char *path, const char *buf, size_t size,
     /* mtime/ctime are stamped by the fs-layer write paths (extend, in-place,
      * rewrite), which already write the inode — no separate touch needed. */
     int rc = s64_vfs_write_file_at_disk(&ctx->vfs, &ctx->fs, path, buf, size, offset);
+    if (rc != 0 && s64_reclaim_on_enospc(ctx)) {
+        rc = s64_vfs_write_file_at_disk(&ctx->vfs, &ctx->fs, path, buf, size, offset);
+    }
     pthread_mutex_unlock(&ctx->lock);
     if (rc != 0) {
         return s64_errno_result();
@@ -221,18 +240,22 @@ static int s64_write(const char *path, const char *buf, size_t size,
 static int s64_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
     s64_ctx *ctx = CTX();
     pthread_mutex_lock(&ctx->lock);
-    if (fi && (fi->flags & O_EXCL)) {
-        int exists = s64_vfs_exists(&ctx->vfs, path);
-        if (exists < 0) {
-            pthread_mutex_unlock(&ctx->lock);
-            return s64_errno_result();
-        }
-        if (exists > 0) {
-            pthread_mutex_unlock(&ctx->lock);
-            return -EEXIST;
-        }
+    int exists = s64_vfs_exists(&ctx->vfs, path);
+    if (exists < 0) {
+        pthread_mutex_unlock(&ctx->lock);
+        return s64_errno_result();
+    }
+    if (exists > 0) {
+        pthread_mutex_unlock(&ctx->lock);
+        if (fi && (fi->flags & O_EXCL)) return -EEXIST;
+        /* Lost a create race: the name exists now. Open it like open(2)
+         * would — truncate only on O_TRUNC, keep its mode and owner. */
+        return s64_open(path, fi);
     }
     int rc = s64_vfs_write_file_disk(&ctx->vfs, &ctx->fs, path, "", 0);
+    if (rc != 0 && s64_reclaim_on_enospc(ctx)) {
+        rc = s64_vfs_write_file_disk(&ctx->vfs, &ctx->fs, path, "", 0);
+    }
     if (rc == 0 && mode != 0) {
         rc = s64_vfs_chmod_disk(&ctx->vfs, &ctx->fs, path, (uint16_t)mode);
     }
@@ -265,6 +288,9 @@ static int s64_truncate(const char *path, off_t size, struct fuse_file_info *fi)
     s64_ctx *ctx = CTX();
     pthread_mutex_lock(&ctx->lock);
     int rc = s64_vfs_truncate_disk(&ctx->vfs, &ctx->fs, path, (uint64_t)size);
+    if (rc != 0 && s64_reclaim_on_enospc(ctx)) {
+        rc = s64_vfs_truncate_disk(&ctx->vfs, &ctx->fs, path, (uint64_t)size);
+    }
     pthread_mutex_unlock(&ctx->lock);
     if (rc != 0) {
         return s64_errno_result();
@@ -276,6 +302,9 @@ static int s64_mkdir(const char *path, mode_t mode) {
     s64_ctx *ctx = CTX();
     pthread_mutex_lock(&ctx->lock);
     int rc = s64_vfs_mkdir_disk(&ctx->vfs, &ctx->fs, path);
+    if (rc != 0 && s64_reclaim_on_enospc(ctx)) {
+        rc = s64_vfs_mkdir_disk(&ctx->vfs, &ctx->fs, path);
+    }
     if (rc == 0 && mode != 0) {
         rc = s64_vfs_chmod_disk(&ctx->vfs, &ctx->fs, path, (uint16_t)mode);
     }
@@ -299,18 +328,16 @@ static int s64_unlink(const char *path) {
     struct fuse_context *fc = fuse_get_context();
     pthread_mutex_lock(&ctx->lock);
     int rc = s64_vfs_unlink_disk(&ctx->vfs, &ctx->fs, path);
+    const int err = rc ? (errno ? errno : EIO) : 0;
     pthread_mutex_unlock(&ctx->lock);
-    if (s64_debug_ops_enabled()) {
+    if (ctx->debug_ops_enabled) {
         char comm[32];
         s64_get_caller_info(fc ? fc->pid : 0, comm, sizeof(comm));
         fprintf(stderr, "[s64] caller op=unlink comm=%s pid=%ld uid=%ld gid=%ld path=%s rc=%d err=%d\n",
                 comm, (long)(fc ? fc->pid : 0), (long)(fc ? fc->uid : 0), (long)(fc ? fc->gid : 0),
-                path ? path : "(null)", rc, errno);
+                path ? path : "(null)", rc, err);
     }
-    if (rc != 0) {
-        return s64_errno_result();
-    }
-    return 0;
+    return -err;
 }
 
 static int s64_rmdir(const char *path) {
@@ -318,18 +345,16 @@ static int s64_rmdir(const char *path) {
     struct fuse_context *fc = fuse_get_context();
     pthread_mutex_lock(&ctx->lock);
     int rc = s64_vfs_rmdir_disk(&ctx->vfs, &ctx->fs, path);
+    const int err = rc ? (errno ? errno : EIO) : 0;
     pthread_mutex_unlock(&ctx->lock);
-    if (s64_debug_ops_enabled()) {
+    if (ctx->debug_ops_enabled) {
         char comm[32];
         s64_get_caller_info(fc ? fc->pid : 0, comm, sizeof(comm));
         fprintf(stderr, "[s64] caller op=rmdir comm=%s pid=%ld uid=%ld gid=%ld path=%s rc=%d err=%d\n",
                 comm, (long)(fc ? fc->pid : 0), (long)(fc ? fc->uid : 0), (long)(fc ? fc->gid : 0),
-                path ? path : "(null)", rc, errno);
+                path ? path : "(null)", rc, err);
     }
-    if (rc != 0) {
-        return s64_errno_result();
-    }
-    return 0;
+    return -err;
 }
 
 static int s64_rename(const char *from, const char *to, unsigned int flags) {
@@ -338,18 +363,16 @@ static int s64_rename(const char *from, const char *to, unsigned int flags) {
     struct fuse_context *fc = fuse_get_context();
     pthread_mutex_lock(&ctx->lock);
     int rc = s64_vfs_rename_disk(&ctx->vfs, &ctx->fs, from, to, flags);
+    const int err = rc ? (errno ? errno : EIO) : 0;
     pthread_mutex_unlock(&ctx->lock);
-    if (s64_debug_ops_enabled()) {
+    if (ctx->debug_ops_enabled) {
         char comm[32];
         s64_get_caller_info(fc ? fc->pid : 0, comm, sizeof(comm));
         fprintf(stderr, "[s64] caller op=rename comm=%s pid=%ld uid=%ld gid=%ld from=%s to=%s rc=%d err=%d\n",
                 comm, (long)(fc ? fc->pid : 0), (long)(fc ? fc->uid : 0), (long)(fc ? fc->gid : 0),
-                from ? from : "(null)", to ? to : "(null)", rc, errno);
+                from ? from : "(null)", to ? to : "(null)", rc, err);
     }
-    if (rc != 0) {
-        return s64_errno_result();
-    }
-    return 0;
+    return -err;
 }
 
 static int s64_link(const char *from, const char *to) {
@@ -415,33 +438,10 @@ static int s64_utimens(const char *path, const struct timespec tv[2],
     (void)fi;
     s64_ctx *ctx = CTX();
     pthread_mutex_lock(&ctx->lock);
-    struct stat st;
-    struct timespec now;
-    if (s64_vfs_getattr(&ctx->vfs, path, &st) != 0 ||
-        clock_gettime(CLOCK_REALTIME, &now) != 0) {
-        pthread_mutex_unlock(&ctx->lock);
-        return s64_errno_result();
-    }
-    uint64_t sec[2] = { (uint64_t)st.st_atime, (uint64_t)st.st_mtime };
-    for (size_t i = 0; tv && i < 2; ++i) {
-        if (tv[i].tv_nsec == UTIME_OMIT) continue;
-        if (tv[i].tv_nsec == UTIME_NOW) {
-            sec[i] = (uint64_t)now.tv_sec;
-            continue;
-        }
-        if (tv[i].tv_sec < 0 || tv[i].tv_nsec < 0 || tv[i].tv_nsec >= 1000000000L) {
-            pthread_mutex_unlock(&ctx->lock);
-            return -EINVAL;
-        }
-        sec[i] = (uint64_t)tv[i].tv_sec;
-    }
-    if (!tv) sec[0] = sec[1] = (uint64_t)now.tv_sec;
-    if (s64_vfs_utime_disk(&ctx->vfs, &ctx->fs, path, sec[0], sec[1]) != 0) {
-        pthread_mutex_unlock(&ctx->lock);
-        return s64_errno_result();
-    }
+    int rc = s64_vfs_utimens_disk(&ctx->vfs, &ctx->fs, path, tv);
+    int result = rc ? s64_errno_result() : 0;
     pthread_mutex_unlock(&ctx->lock);
-    return 0;
+    return result;
 }
 
 static int s64_release(const char *path, struct fuse_file_info *fi) {
@@ -450,9 +450,9 @@ static int s64_release(const char *path, struct fuse_file_info *fi) {
     s64_ctx *ctx = CTX();
     pthread_mutex_lock(&ctx->lock);
     s64_vfs_handle_unref(&ctx->vfs, (uint64_t)fi->fh);
-    s64_vfs_release_orphan(&ctx->vfs, &ctx->fs, (uint64_t)fi->fh);
+    int rc = s64_vfs_release_orphan(&ctx->vfs, &ctx->fs, (uint64_t)fi->fh);
     pthread_mutex_unlock(&ctx->lock);
-    return 0;
+    return rc ? s64_errno_result() : 0;
 }
 
 static int s64_opendir(const char *path, struct fuse_file_info *fi) {
@@ -496,15 +496,18 @@ static int s64_statfs(const char *path, struct statvfs *st) {
     st->f_frsize = ctx->fs.sb.block_size;
     st->f_blocks = ctx->fs.sb.total_blocks;
     uint64_t free_blocks = 0, used_inodes = 0;
-    if (s64_fs_count_free_blocks(&ctx->fs, &free_blocks) == 0) {
-        st->f_bfree = free_blocks;
-        st->f_bavail = free_blocks;
+    if (s64_fs_count_free_blocks(&ctx->fs, &free_blocks) != 0 ||
+        s64_fs_count_used_inodes(&ctx->fs, &used_inodes) != 0) {
+        int err = s64_errno_result();
+        pthread_mutex_unlock(&ctx->lock);
+        return err;
     }
+    st->f_bfree = free_blocks;
+    uint64_t reserve = s64_vfs_metadata_reserve(&ctx->vfs) + 1u;
+    st->f_bavail = free_blocks > reserve ? free_blocks - reserve : 0;
     st->f_files = ctx->fs.sb.inode_count;
-    if (s64_fs_count_used_inodes(&ctx->fs, &used_inodes) == 0) {
-        st->f_ffree = (ctx->fs.sb.inode_count > used_inodes)
-            ? (ctx->fs.sb.inode_count - used_inodes) : 0;
-    }
+    st->f_ffree = (ctx->fs.sb.inode_count > used_inodes)
+        ? (ctx->fs.sb.inode_count - used_inodes) : 0;
     st->f_fsid = (unsigned long)(ctx->fs.sb.magic ^ (ctx->fs.sb.magic >> 32));
     st->f_namemax = S64_NAME_MAX;
     pthread_mutex_unlock(&ctx->lock);
@@ -539,7 +542,9 @@ static int s64_fsync(const char *path, int isdatasync, struct fuse_file_info *fi
      * A checkpoint must never be written while dirty directories remain
      * unflushed, and never after partial flush failure.
      */
-    /* v4: global flush. TODO(v5): target only the file's parent directory. */
+    /* Global by design, not a shortcut: a checkpoint publishes the whole
+     * volume and truncates every dirlog, so flushing only this file's parent
+     * would violate the rule above. Per-file fsync needs per-dir commits. */
     int rc = s64_vfs_flush_all_dirty_dirs(&ctx->vfs, &ctx->fs);
     if (rc == 0) {
         if (s64_vfs_has_dirty_dirs(&ctx->vfs)) {
@@ -580,6 +585,7 @@ static void *s64_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
         /* Raise max_write to 1MB to reduce FUSE round-trips for large sequential
          * writes. The write handler is already size-agnostic; this is safe. */
         conn->max_write = 1u << 20;
+        conn->time_gran = CTX()->fs.sb.version == S64_VERSION_SECONDS ? 1000000000u : 1u;
         /* Let the kernel clear setuid/setgid on write, truncate, and chown. */
         conn->want &= ~(unsigned)FUSE_CAP_HANDLE_KILLPRIV;
 #ifdef FUSE_CAP_RENAME_EXCHANGE
@@ -601,28 +607,11 @@ static void s64_destroy(void *private_data) {
 
     s64_log("[s64] unmount: begin cleanup");
 
-    /*
-     * Durability contract (v4 — split model):
-     * Flush all dirty directories before checkpoint at clean umount.
-     * On flush failure, skip checkpoint (partial truth is worse than none).
-     */
-    int flush_rc = s64_vfs_flush_all_dirty_dirs(&ctx->vfs, &ctx->fs);
-    if (flush_rc != 0) {
-        S64_DBG(
-                "[s64] umount: dirty dir flush failed rc=%d; skipping checkpoint. "
-                "Namespace may be incomplete.\n",
-                flush_rc);
-    } else if (s64_vfs_has_dirty_dirs(&ctx->vfs)) {
-        S64_DBG("[s64] umount: dirty dirs remain after flush; skipping checkpoint.\n");
-    } else {
-        (void)s64_checkpoint_now(ctx, "umount");
-    }
-    s64_vfs_destroy(&ctx->vfs);
-    s64_fs_close(&ctx->fs);
-    pthread_mutex_destroy(&ctx->lock);
-
-    s64_log("[s64] unmount: cleanup complete");
-    free(ctx);
+    int rc = s64_vfs_flush_all_dirty_dirs(&ctx->vfs, &ctx->fs);
+    if (rc != 0) rc = s64_errno_result();
+    else if (s64_vfs_has_dirty_dirs(&ctx->vfs)) rc = -EIO;
+    else rc = s64_checkpoint_now(ctx, "umount");
+    if (rc) fprintf(stderr, "slim64fs: unmount checkpoint failed: %s\n", strerror(-rc));
 }
 
 static struct fuse_operations s64_ops = {
@@ -651,6 +640,7 @@ static struct fuse_operations s64_ops = {
 
     /* Option A durability hooks */
     .fsync    = s64_fsync,
+    .fsyncdir = s64_fsync,
     .flush    = s64_flush,
 
     .init     = s64_init,
@@ -677,6 +667,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     ctx->img_path = img_path;
+    ctx->debug_ops_enabled = getenv("S64_DEBUG_OPS") != NULL;
     pthread_mutex_init(&ctx->lock, NULL);
 
     if (s64_fs_open(&ctx->fs, img_path) != 0) {
@@ -735,6 +726,12 @@ int main(int argc, char *argv[]) {
 
     int ret = fuse_main(fuse_argc, fuse_argv, &s64_ops, ctx);
 
+    /* fuse_main can return before init/destroy (help, version, mount
+     * error). Only destroy checkpoints, main always owns the resources. */
     free(fuse_argv);
+    s64_vfs_destroy(&ctx->vfs);
+    s64_fs_close(&ctx->fs);
+    pthread_mutex_destroy(&ctx->lock);
+    free(ctx);
     return ret;
 }

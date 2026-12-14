@@ -197,6 +197,7 @@ static int initialize_root_and_checkpoint(const char *img) {
     din_root.gid = (uint32_t)getgid();
     din_root.size = (uint64_t)root_off;
     din_root.first_block = root_block;
+    s64_inode_stamp(&din_root, S64_CREATE);
 
     if (s64_fs_write_inode(&fs, 1, &din_root) != 0) {
         s64_fs_close(&fs);

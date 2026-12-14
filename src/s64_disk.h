@@ -39,6 +39,8 @@ int s64_inode_decode(s64_disk_inode *out, const uint8_t in[S64_INODE_SIZE]);
 int s64_dirent_header_decode(const uint8_t *src, size_t cap,
                              uint64_t *ino, uint16_t *reclen,
                              uint8_t *namelen, uint8_t *type);
+int s64_dirent_validate_record(const uint8_t *block, size_t block_size, size_t offset,
+                               uint16_t reclen, uint16_t namelen, uint8_t type);
 int s64_dirent_pack(uint8_t *dst, size_t cap, uint64_t ino, uint8_t type,
                     const char *name, size_t *written);
 int s64_dirent_name_valid(const char *name, size_t namelen);

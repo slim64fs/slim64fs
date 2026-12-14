@@ -63,19 +63,18 @@ returns successfully:
 - `rmdir()` — directory is removed
 - `truncate()` — file size reflects the truncation
 
-**Mechanism:** `fsync()` triggers `flush_all_dirty_dirs()` followed by
-`s64_fs_checkpoint()`. The checkpoint writes a new superblock slot with a
-monotonically increasing generation number. On remount, the slot with the
-highest valid generation is selected. All operations committed before the
-checkpoint are visible after remount.
+**Mechanism** — File and directory sync both flush all dirty directories,
+truncate their logs and publish a checkpoint. A failed flush or log cleanup
+stops publication and returns an error. On dual-slot images, the highest
+valid commit generation selects the checkpoint. The superblock stays fixed.
 
 ### 2.2 After Clean Unmount
 
 All fsynced operations are durable after a clean unmount (`fusermount3 -u`).
 
-**Mechanism:** `s64_destroy()` calls `flush_all_dirty_dirs()` followed by
-`s64_fs_checkpoint()`. This is equivalent to an implicit `fsync()` on the
-entire filesystem at unmount time.
+**Mechanism** — Clean unmount attempts the same sequence. Its callback
+cannot return a checkpoint error to the writer. For confirmation, call
+`fsync()` and check its result before unmounting.
 
 Note: clean unmount is not power-loss-safe. If power is lost during unmount,
 the checkpoint may not complete. This is acceptable — clean unmount is not
@@ -98,17 +97,22 @@ consistent state. "Consistent" means:
 - No orphaned inodes that are referenced by directory entries
 - No directory entries that reference nonexistent inodes
 - Bitmap accurately reflects allocated blocks
-- Dirlog, if present, can be replayed to restore in-flight namespace mutations
+- Every block the recovered state references still holds that state's data:
+  blocks freed after a checkpoint are not reallocated until the next one
+  publishes (V14.2; before that, a crash could return another file's bytes
+  or leave a directory unreadable)
 
 Metadata consistency does NOT imply that all recently committed operations
 survived. It means the on-disk state is internally coherent.
 
-### 2.5 Superblock Dual-Slot Atomicity
+### 2.5 Commit Dual-Slot Atomicity
 
-The superblock uses a dual-slot design with generation numbers. A checkpoint
-writes the new slot before invalidating the old slot. On remount, if the new
-slot's CRC is invalid, the old slot is used. This prevents a partial checkpoint
-write from corrupting the filesystem.
+The commit record (not the superblock) is dual-slot with generation numbers.
+A checkpoint writes the inactive slot and never overwrites the slot the
+recoverable state depends on (FORMAT.md §4). On remount, a torn or invalid
+slot is ignored and the other is used. The superblock is written once at
+format and never again (V14.2), so it cannot be torn by a crash; its
+generation field is advisory.
 
 ---
 
@@ -179,25 +183,30 @@ unchanged after remount. No corruption, no orphans.
 
 ### W2: Mid-Checkpoint Window
 
-**When:** During `s64_fs_checkpoint()` — after the new superblock slot is
-being written but before it completes.  
-**What is on disk:** Previous checkpoint slot (valid) plus partial new slot.  
-**On crash:** The partial new slot will fail CRC validation on remount.
-The previous slot is selected. All operations since the previous checkpoint
-are lost.  
-**Expected behavior:** Rollback to previous checkpoint. No corruption.
+**When:** Anywhere inside `s64_fs_checkpoint()`.  
+**What is on disk:** Commit N (old shadow intact), or commit N+1 (authorises
+the primary, which nothing mutates during a checkpoint) while the shadow is
+being refreshed, or commit N+2. See FORMAT.md §4.  
+**On crash:** The newest valid commit whose tables check out is used.  
+**Expected behavior:** Old or new checkpoint, never a mix, never EIO.  
+**Status (V14.2):** The previous protocol rewrote the only shadow before
+publishing its commit; a crash inside that rewrite made the image
+unopenable (audit G2). The fix was checked with a crash-point matrix that
+kills the process after every write and fsync of a checkpoint: 0 bad states
+out of 10 crash points (pre-fix: 63 unopenable).
 
 ### W3: Dirty Directory Pre-Flush Window
 
 **When:** After a namespace mutation (mkdir, unlink, rename) but before
 `flush_all_dirty_dirs()` runs.  
 **What is on disk:** Previous directory state (old dirent block).  
-**What is in the dirlog:** The mutation is recorded (dirlog is fsynced
-per-append).  
-**On crash:** Dirlog replay on remount reconstructs the mutation. The
-directory reflects the correct post-mutation state.  
-**Expected behavior:** Mutation survives via dirlog replay. This is the
-primary crash recovery path.
+**What is in the dirlog:** The mutation is recorded, but the dirlog head
+lives in the directory inode, which recovery rolls back to the last
+checkpoint along with the rest of the inode table.  
+**On crash:** The namespace returns to the last checkpoint (Option A: only
+fsync/sync/unmount are durability points). The mutation is lost, not
+replayed. (Corrected 2026-09-23; this entry previously claimed replay.)  
+**Expected behavior:** Clean rollback to the last checkpoint.
 
 ### W4: Post-Flush Pre-Checkpoint Window
 
@@ -206,14 +215,17 @@ primary crash recovery path.
 **What is on disk:** New dirent blocks are written. Superblock still points
 to previous checkpoint generation.  
 **On crash:** On remount, the previous checkpoint is selected. The new
-dirent blocks are on disk but the inode pointers to them may not be in the
-checkpoint. Dirlog replay compensates.  
-**Expected behavior:** Consistent state recovered via checkpoint + dirlog.
+dirent blocks are unreferenced; the old ones are intact because freed blocks
+are not reused before the next checkpoint.  
+**Expected behavior:** Rollback to the previous checkpoint.
 
 ### W5: Dirlog Truncation Window
 
-**When:** After a successful checkpoint, `s64_vfs_truncate_all_dirlogs()`
-frees dirlog blocks for all live directories.  
+**When:** `s64_vfs_truncate_all_dirlogs()` frees dirlog blocks for all live
+directories. Since V14.2 this runs inside the checkpoint, before the
+snapshot, so the commit covers it. Running it afterwards left the primary
+differing from the commit, so every mount, including after a clean unmount,
+went through shadow restore.  
 **What is at risk:** If power is lost during dirlog truncation, some dirlog
 blocks may be freed in the bitmap but still referenced by the directory inode.  
 **On crash:** The dirlog head pointer in the inode points to a freed block.
@@ -238,7 +250,11 @@ Salvage removes the orphan entry.
 
 ### W7: txn_block PENDING on Mount
 
-**When:** After `s64_txn_write_state(PENDING)` at the start of a file-append
+**Status (V14.2):** Writers no longer emit txn records. Shadow restore
+alone rewinds a partial append, as described below. Open still clears a
+PENDING block left by an older writer.
+
+**When (V9–V14.1 writers):** After `s64_txn_write_state(PENDING)` at the start of a file-append
 operation, but before `s64_txn_write_state(COMMITTED)` or the next
 `s64_fs_checkpoint()`.  
 **What is on disk:** txn_block carries a valid PENDING header. The primary
@@ -347,6 +363,7 @@ Slim64FS will honor those boundaries correctly.
 | V8.2 | 2026-05-16 | Updated after crash matrix: 310/0, W5 fix confirmed, warning taxonomy finalized |
 | V8.5 | 2026-05-16 | Recovery audit: W5 closed, generic/035 deferred, orphan policy documented |
 | V8.6 | 2026-05-20 | Final — all gates complete (crash matrix 310/0, fsx 25-seed, fsstress 100/100) |
+| V14.2 | 2026-09-23 | Audit G1/G2/G8: deferred block reuse, crash-safe checkpoint protocol, dirlog truncation inside checkpoint; W3/W4 corrected (no dirlog replay of post-checkpoint mutations); W7 txn writes retired |
 
 ---
 

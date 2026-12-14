@@ -28,9 +28,6 @@
 #include "s64_extent_map.h"
 #include "s64_fs.h"
 
-extern int s64_dirent_validate_record(const uint8_t *block, size_t block_size, size_t offset,
-                                      uint16_t reclen, uint16_t namelen, uint8_t type);
-
 typedef enum {
     MODE_NONE = 0,
     MODE_ORPHANS,

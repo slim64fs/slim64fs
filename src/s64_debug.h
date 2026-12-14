@@ -17,7 +17,7 @@
  * through this macro.
  */
 static inline int s64_debug_enabled(void) {
-    static int cached = -1;
+    static _Atomic int cached = -1;
     if (cached < 0) cached = (getenv("S64_DEBUG") != NULL) ? 1 : 0;
     return cached;
 }

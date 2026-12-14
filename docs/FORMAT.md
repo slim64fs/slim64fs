@@ -5,7 +5,7 @@ aliases: [On-Disk Format, Format Specification, FORMAT]
 
 # slim64fs On-Disk Format Specification
 
-**Version:** V9 (format version `0x00090002`)
+**Version:** V9.3 (`0x00090003`), introduced in Slim64FS V14.4
 **Status:** LOCKED — no field may be added, removed, or reinterpreted without a version bump and a new FORMAT.md revision.
 **Endianness:** All multi-byte integers are little-endian on disk.
 **Block size:** 4096 bytes (fixed; not configurable post-format).
@@ -77,13 +77,13 @@ Wire size: 128 bytes. CRC covers bytes 0–127 with `sb_crc32c` zeroed during co
 | Offset | Size | Field | Description |
 |--------|------|-------|-------------|
 | 0 | 8 | `magic` | `0x534C363446533100` (`"SL64FS1\0"` LE) |
-| 8 | 4 | `version` | Format version; V9 = `0x00090002` |
+| 8 | 4 | `version` | V9.3 = `0x00090003`, V9.2 = `0x00090002` |
 | 12 | 4 | `block_size` | Must equal 4096 |
 | 16 | 8 | `total_blocks` | Total blocks in image |
 | 24 | 8 | `root_ino` | Root directory inode number (always 1) |
 | 32 | 8 | `alloc_start` | First block of data allocation region |
 | 40 | 8 | `alloc_len` | Number of allocatable data blocks |
-| 48 | 4 | `generation` | Checkpoint counter; incremented by `s64_fs_checkpoint()`. Initialized to 0 on format. |
+| 48 | 4 | `generation` | Advisory. Written at format (0); pre-V14.2 writers updated it at every checkpoint. Since V14.2 the superblock is never rewritten after format — the authoritative generation is the newest valid commit record (§4). Readers MUST NOT treat a mismatch with the commit generation as corruption. |
 | 52 | 4 | `sb_crc32c` | CRC32C of bytes 0–127 (this field zeroed during computation) |
 | 56 | 8 | `bitmap_start` | Block number of primary allocation bitmap |
 | 64 | 8 | `bitmap_blocks` | Number of bitmap blocks (variable; computed by `s64_fs_compute_layout()`) |
@@ -98,7 +98,7 @@ Wire size: 128 bytes. CRC covers bytes 0–127 with `sb_crc32c` zeroed during co
 
 **Validation rules (enforced by `s64_fs_open()`):**
 - `magic` must equal `S64_SUPER_MAGIC`
-- `version` must equal `S64_SUPER_VERSION` (`0x00090002`)
+- `version` must be V9.3 or V9.2
 - `sb_crc32c` must match CRC32C of bytes 0–127 (field zeroed)
 
 Note: `block_size` and `root_ino` are **not** validated by the open path; they are validated by `slim64fs-check` (fsck) as `BAD_SUPER_BLOCK_SIZE` and `BAD_SUPER_ROOT_INO`.
@@ -119,7 +119,7 @@ before computing or verifying this CRC (see `s64_commit_crc()`, `src/s64_fs.c`).
 | Offset | Size | Field | Description |
 |--------|------|-------|-------------|
 | 0 | 8 | `magic` | `0x533634434D543100` (`"S64CMT1\0"` LE) |
-| 8 | 4 | `version` | Must equal `S64_SUPER_VERSION` |
+| 8 | 4 | `version` | Must equal the image superblock version |
 | 12 | 4 | `generation` | Monotonically increasing; higher generation = more recent |
 | 16 | 4 | `bitmap_crc32c` | CRC32C of primary allocation bitmap |
 | 20 | 4 | `inode_crc32c` | CRC32C of primary inode table |
@@ -128,13 +128,28 @@ before computing or verifying this CRC (see `s64_commit_crc()`, `src/s64_fs.c`).
 | 32 | 4 | `commit_crc32c` | CRC32C of bytes 0–99 + 4 zero bytes (104 total; this field zeroed during computation) |
 | 36 | 64 | `reserved` | Must be zero on write; ignored on read |
 
-**Active slot selection:** The slot with the higher valid `generation` wins. If both are invalid (bad CRC or magic), the filesystem is unrecoverable without fsck. If generations are equal, the advisory hint in `superblock.reserved[8]` breaks the tie.
+**Active slot selection:** The slot with the higher valid `generation` wins. If both are invalid (bad CRC or magic), the filesystem is unrecoverable without fsck. If generations are equal, the advisory hint in `superblock.reserved[8]` breaks the tie. The superblock's `generation` and hint are advisory: on open the writer derives the next generation and the slot to preserve from the commit records themselves.
+
+**Checkpoint protocol (V14.2).** There is one shadow area, so it must never be the only recovery source while it is being rewritten:
+
+1. fsync the primary bitmap and inode table (both are written through).
+2. Commit N+1 to the inactive slot: primary CRCs = current tables, shadow CRCs = the untouched old shadow. fsync. The primary is now committed state.
+3. Copy only the blocks where primary and shadow differ into the shadow. fsync.
+4. Commit N+2 to the other slot: shadow CRCs = primary CRCs. fsync.
+
+The superblock is not written: it is immutable after format, so a crash can never tear it (it has no redundant copy).
+
+A crash at any point recovers to commit N (old shadow intact), N+1 (primary unchanged — nothing mutates it during a checkpoint) or N+2. Step 4 is skipped when no block differed. Commit semantics are unchanged, so images written this way open with older readers and vice versa.
+
+**Block lifetime.** A block freed after checkpoint N is cleared in the primary bitmap immediately but is not reallocated until the next checkpoint publishes: commit N may still reference it, and reusing it would let a crash restore an inode that points at another file's data.
 
 ---
 
 ## 5. Transaction Block
 
 One block, at the fixed position `commit_block_b + 1` (derived; not stored as a separate superblock field). Records the intent of a multi-step file-append extent operation so that incomplete operations can be identified on remount.
+
+**Status (V14.2):** writers no longer emit txn records. Recovery never depended on them — shadow restore rewinds a partial append on its own — and the two per-append writes were 40% of append I/O. The layout slot and the open-time classification (below) remain so images written by older versions still open cleanly.
 
 Wire size: 64 bytes used; block is 4096 bytes; remainder zeroed on write.
 
@@ -148,7 +163,7 @@ Wire size: 64 bytes used; block is 4096 bytes; remainder zeroed on write.
 | 32 | 4 | `crc32c` | CRC32C of bytes 0–63 (this field zeroed during computation) |
 | 36 | 28 | `reserved` | Must be zero on write; ignored on read |
 
-**State machine (file-append path):**
+**State machine (file-append path, V9–V14.1 writers):**
 1. PENDING written before extent allocation and data writes begin.
 2. COMMITTED written after `s64_fs_write_inode()` completes with the new extent map.
 3. Block zeroed unconditionally during `s64_fs_checkpoint()`.
@@ -174,12 +189,20 @@ Wire size: 64 bytes used; block is 4096 bytes; remainder zeroed on write.
 | 28 | 8 | `atime_sec` | Last access time (seconds since Unix epoch) |
 | 36 | 8 | `mtime_sec` | Last modification time |
 | 44 | 8 | `ctime_sec` | Last status change time |
-| 52 | 76 | `reserved` | Type-specific overlay (see below); zero for unused inodes |
+| 52 | 64 | `reserved` | Type-specific overlay |
+| 116 | 4 | `atime_nsec` | Access time fraction |
+| 120 | 4 | `mtime_nsec` | Modification time fraction |
+| 124 | 4 | `ctime_nsec` | Status change time fraction |
+
+V9.3 stores each fraction as an unsigned little-endian integer from 0 through
+999,999,999. A fraction outside that range causes an inode read error. The
+seconds fields keep their original offsets. The V9.2 driver path ignores
+bytes 116–127 on read and zeros them on write. Unused inodes remain all zero.
 
 **`reserved` field ownership by inode type:**
 
-- **Regular file:** Extent map encoder/decoder owns bytes 52–127. Format defined by `s64_extent_map`.
-- **Directory inode:** Bytes 52–59 store `dirlog_head_block` (LE u64) — the block number of the head of the dirlog chain for this directory. Zero means no dirlog chain. Bytes 60–127 are reserved and must be zero.
+- **Regular file:** Extent map encoder/decoder owns bytes 52–115. Format defined by `s64_extent_map`.
+- **Directory inode:** Bytes 52–59 store `dirlog_head_block` (LE u64) — the block number of the head of the dirlog chain for this directory. Zero means no dirlog chain. Bytes 60–115 are reserved and must be zero.
 - **Symlink:** File data contains the link target as a null-terminated string. `reserved` is zero.
 - **Unused inode (mode == 0, links == 0):** All fields including `reserved` must be zero.
 
@@ -216,9 +239,9 @@ Directory data is stored as a packed sequence of variable-length records within 
 
 **Constraints:**
 - `namelen` in range [1, 255] (`S64_NAME_MAX = 255`)
-- `reclen` must equal `12 + namelen + 1`
+- `reclen` ≥ `12 + namelen + 1`. It is exactly that, except for the last record in a block, whose `reclen` may extend to the end of the 4088-byte block payload to absorb slack (ext2 style). Readers step by `reclen`.
 - `type` must be 1, 2, or 3
-- Records do not cross block boundaries
+- Records do not cross block boundaries. Directories written before V14.2 could violate this (records straddled blocks once a directory passed 4088 bytes); the loader still reads them, and the next flush of such a directory rewrites it in the correct layout.
 
 ---
 
@@ -259,7 +282,7 @@ Payload begins at offset 16. Records are packed sequentially into bytes 16 throu
 
 `bitmap_blocks` consecutive blocks (variable; computed by `s64_fs_compute_layout()`) covering all block numbers 0 through `total_blocks − 1`. Bit N corresponds to absolute block N. Bit = 0 means free; bit = 1 means allocated. Blocks 0 through `alloc_start − 1` (structural blocks) are pre-marked allocated at format time. Bits for block numbers ≥ `alloc_start + alloc_len` are also pre-marked allocated to prevent the allocator from issuing them.
 
-The shadow bitmap is a byte-for-byte copy written before the primary during checkpoint, providing rollback capability.
+The shadow bitmap is a byte-for-byte copy of the committed primary, refreshed during checkpoint (§4) only where it differs, providing rollback capability.
 
 ---
 
@@ -271,8 +294,8 @@ The following write orderings are invariants. Violating them corrupts the image 
 |--------|-----------|
 | W1: Superblock update | Write superblock last; never update in place during operation |
 | W2: Commit slot write | Write full commit block atomically; partial writes render the slot invalid |
-| W3: Bitmap before inode | On alloc: write bitmap (mark used) before writing inode. On free: write inode (clear reference) before bitmap (mark free) |
-| W4: Checkpoint ordering | Shadow structures written and fsync'd before commit block updated |
+| W3: Bitmap before inode | On alloc: write bitmap (mark used) before writing inode. On free: write inode (clear reference) before bitmap (mark free); the freed block is not reallocated until the next checkpoint publishes (§4) |
+| W4: Checkpoint ordering | Never rewrite the shadow while a commit depends on it: commit N+1 (authorising the primary) is durable before any shadow block changes (§4) |
 | W5: Dirlog head free | Zero and flush inode's `dirlog_head_block` to disk **before** calling `s64_fs_free_block` on the dirlog head. A crash between these two writes leaks a block (fsck-visible); a reversed ordering produces a live dirent head pointing to a freed block (silent corruption) |
 | W6: Dirlog append | Write new dirlog block to disk before updating `used` count in the preceding block |
 
@@ -283,9 +306,14 @@ The following write orderings are invariants. Violating them corrupts the image 
 | Format Version | Description |
 |---------------|-------------|
 | `0x00080002` | V8: Shadow bitmap/inode table; dual commit slots; deferred orphan reclamation |
-| `0x00090002` | V9: Format locked; `_Static_assert` guards; this document |
+| `0x00090002` | V9.2, whole seconds |
+| `0x00090003` | V9.3, nanosecond fractions in the last 12 bytes of each inode |
 
-Images with version `0x00080002` can be migrated to V9 using `s64-migrate-v8-to-v9`. Images with any other version are rejected at open time.
+V14.4 reads and writes both V9 versions. A checkpoint preserves the image
+version. New formats use V9.3. Older drivers reject V9.3. The V8 migration
+tool still produces V9.2. To switch an existing volume to nanoseconds, copy
+its files to a separate, freshly formatted V9.3 volume and verify them.
+Existing whole-second times have no recoverable fractional information.
 
 ---
 

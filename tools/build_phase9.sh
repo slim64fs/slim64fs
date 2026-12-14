@@ -70,7 +70,6 @@ fi
 
 CORE=(
     "$ROOT/src/s64_crc32c.c"
-    "$ROOT/src/s64_alloc.c"
     "$ROOT/src/s64_meta.c"
     "$ROOT/src/s64_disk.c"
     "$ROOT/src/s64_extent_map.c"

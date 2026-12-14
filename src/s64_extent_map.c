@@ -6,6 +6,9 @@
 #include "s64_extent_map.h"
 #include "s64_disk.h"
 
+_Static_assert(16u + 16u * S64_EXT_INLINE_MAX == sizeof(((s64_disk_inode *)0)->reserved),
+               "extent map must end before inode nanoseconds");
+
 static int s64_extent_range_valid(const s64_fs *fs, uint64_t start, uint64_t len) {
     if (!fs || fs->sb.alloc_start > fs->sb.total_blocks ||
         fs->sb.alloc_len > fs->sb.total_blocks - fs->sb.alloc_start) {

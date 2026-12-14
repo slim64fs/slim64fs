@@ -21,6 +21,25 @@
 #include "s64_extent_map.h"
 #include "s64_txn.h"
 
+/* Sample once so all fields updated by one operation agree. */
+void s64_inode_stamp(s64_disk_inode *din, enum s64_stamp kind) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+        now.tv_sec = time(NULL);
+        now.tv_nsec = 0;
+    }
+    din->ctime_sec = (uint64_t)now.tv_sec;
+    din->ctime_nsec = (uint32_t)now.tv_nsec;
+    if (kind != S64_CHANGE) {
+        din->mtime_sec = din->ctime_sec;
+        din->mtime_nsec = din->ctime_nsec;
+    }
+    if (kind == S64_CREATE) {
+        din->atime_sec = din->ctime_sec;
+        din->atime_nsec = din->ctime_nsec;
+    }
+}
+
 static int s64_open_debug_enabled(void) {
     const char *v = getenv("S64_OPEN_DEBUG");
     return (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
@@ -157,12 +176,37 @@ static void s64_bm_cache_set(s64_fs *fs, uint64_t idx) {
     s64_bm_mark_dirty(fs, idx);
 }
 
+/* Immediate clear: only for blocks the committed state cannot reference —
+ * rolling back a tentative allocation from the same operation, or reclaiming
+ * a block no inode claims. */
 static void s64_bm_cache_clear(s64_fs *fs, uint64_t idx) {
     if (fs->free_blocks_cache_valid && s64_bm_test(fs->bitmap_cache, idx)) {
         fs->free_blocks_cache++;
     }
     s64_bm_clear(fs->bitmap_cache, idx);
     s64_bm_mark_dirty(fs, idx);
+}
+
+/* Deferred free: the bitmap (and so the next checkpoint) records the block as
+ * free, but the allocator may not reuse it until that checkpoint publishes. */
+static void s64_bm_cache_free(s64_fs *fs, uint64_t idx) {
+    if (!s64_bm_test(fs->bitmap_cache, idx)) return;
+    s64_bm_clear(fs->bitmap_cache, idx);
+    s64_bm_mark_dirty(fs, idx);
+    s64_bm_set(fs->pending_free, idx);
+    fs->pending_free_count++;
+}
+
+/* Allocatable test: allocated, or freed since the last checkpoint. */
+static int s64_bm_busy(const s64_fs *fs, uint64_t idx) {
+    return s64_bm_test(fs->bitmap_cache, idx) || s64_bm_test(fs->pending_free, idx);
+}
+
+static void s64_release_pending_frees(s64_fs *fs) {
+    if (!fs->pending_free || fs->pending_free_count == 0) return;
+    if (fs->free_blocks_cache_valid) fs->free_blocks_cache += fs->pending_free_count;
+    memset(fs->pending_free, 0, fs->bitmap_cache_len);
+    fs->pending_free_count = 0;
 }
 
 static uint32_t s64_commit_crc(const s64_commit *in) {
@@ -295,41 +339,6 @@ static int s64_inode_table_bytes(const s64_super *sb, size_t *out) {
     return s64_blocks_to_size(sb->inode_table_blocks, out);
 }
 
-/* Read all inode table blocks (live or shadow) into a flat buffer. */
-static int s64_read_inode_blocks(int fd, uint64_t start_block, uint64_t nblocks,
-                                 uint8_t *out, size_t buflen) {
-    size_t need = 0;
-    if (!out || s64_blocks_to_size(nblocks, &need) != 0 ||
-        buflen < need || start_block > UINT64_MAX - nblocks) {
-        errno = EINVAL;
-        return -1;
-    }
-    for (uint64_t i = 0; i < nblocks; ++i) {
-        if (s64_read_raw_block_fd(fd, start_block + i,
-                                  out + (size_t)i * S64_BLOCK_SIZE) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int s64_write_inode_blocks(int fd, uint64_t start_block, uint64_t nblocks,
-                                  const uint8_t *in) {
-    size_t ignored = 0;
-    if (!in || s64_blocks_to_size(nblocks, &ignored) != 0 ||
-        start_block > UINT64_MAX - nblocks) {
-        errno = EINVAL;
-        return -1;
-    }
-    for (uint64_t i = 0; i < nblocks; ++i) {
-        if (s64_write_raw_block_fd(fd, start_block + i,
-                                   in + (size_t)i * S64_BLOCK_SIZE) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
 static int s64_read_bitmap_blocks_fd(int fd, const s64_super *sb, uint8_t *bitmap) {
     for (uint64_t i = 0; i < sb->bitmap_blocks; ++i) {
         if (s64_read_raw_block_fd(fd, sb->bitmap_start + i, bitmap + i * S64_BLOCK_SIZE) != 0) {
@@ -342,15 +351,6 @@ static int s64_read_bitmap_blocks_fd(int fd, const s64_super *sb, uint8_t *bitma
 static int s64_write_bitmap_blocks_fd(int fd, const s64_super *sb, const uint8_t *bitmap) {
     for (uint64_t i = 0; i < sb->bitmap_blocks; ++i) {
         if (s64_write_raw_block_fd(fd, sb->bitmap_start + i, bitmap + i * S64_BLOCK_SIZE) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int s64_read_shadow_bitmap_blocks_fd(int fd, const s64_super *sb, uint8_t *bitmap) {
-    for (uint64_t i = 0; i < sb->bitmap_blocks; ++i) {
-        if (s64_read_raw_block_fd(fd, sb->shadow_bitmap_start + i, bitmap + i * S64_BLOCK_SIZE) != 0) {
             return -1;
         }
     }
@@ -382,10 +382,17 @@ static int s64_bitmap_cache_ensure(s64_fs *fs) {
     }
     size_t len = 0;
     if (s64_bitmap_bytes(&fs->sb, &len) != 0) return -1;
-    if (!fs->bitmap_cache || fs->bitmap_cache_len != len) {
+    if (!fs->bitmap_cache || !fs->pending_free || fs->bitmap_cache_len != len) {
         free(fs->bitmap_cache);
+        free(fs->pending_free);
         fs->bitmap_cache = (uint8_t *)calloc(1, len);
-        if (!fs->bitmap_cache) {
+        fs->pending_free = (uint8_t *)calloc(1, len);
+        fs->pending_free_count = 0;
+        if (!fs->bitmap_cache || !fs->pending_free) {
+            free(fs->bitmap_cache);
+            free(fs->pending_free);
+            fs->bitmap_cache = NULL;
+            fs->pending_free = NULL;
             fs->bitmap_cache_len = 0;
             fs->bitmap_cache_valid = 0;
             errno = ENOMEM;
@@ -473,7 +480,7 @@ static int s64_bitmap_clear_ranges(s64_fs *fs,
             return -1;
         }
         for (uint64_t j = 0; j < rec[i].len; ++j) {
-            s64_bm_cache_clear(fs, rec[i].start + j);
+            s64_bm_cache_free(fs, rec[i].start + j);
         }
     }
 
@@ -687,114 +694,77 @@ int s64_fs_inode_free_blocks(s64_fs *fs, const s64_disk_inode *din) {
     return s64_bitmap_clear_ranges(fs, rec, count);
 }
 
+/* CRC32C of a metadata region, streamed one block at a time. CRC32C chains
+ * (crc(crc(0,a),b) == crc(0,a||b)), so this equals the whole-buffer CRC that
+ * existing commit records were written with — no RAM copy of the tables. */
+static int s64_region_crc(int fd, uint64_t start, uint64_t nblocks, uint32_t *crc_out) {
+    uint8_t blk[S64_BLOCK_SIZE];
+    uint32_t crc = 0;
+    for (uint64_t i = 0; i < nblocks; ++i) {
+        if (s64_read_raw_block_fd(fd, start + i, blk) != 0) return -1;
+        crc = s64_crc32c(crc, blk, S64_BLOCK_SIZE);
+    }
+    *crc_out = crc;
+    return 0;
+}
+
+static int s64_tables_crc(int fd, const s64_super *sb, int shadow,
+                          uint32_t *bm_crc, uint32_t *ino_crc) {
+    if (s64_region_crc(fd, shadow ? sb->shadow_bitmap_start : sb->bitmap_start,
+                       sb->bitmap_blocks, bm_crc) != 0 ||
+        s64_region_crc(fd, shadow ? sb->shadow_inode_start : sb->inode_table_start,
+                       sb->inode_table_blocks, ino_crc) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int s64_region_copy(int fd, uint64_t src, uint64_t dst, uint64_t nblocks) {
+    uint8_t blk[S64_BLOCK_SIZE];
+    for (uint64_t i = 0; i < nblocks; ++i) {
+        if (s64_read_raw_block_fd(fd, src + i, blk) != 0 ||
+            s64_write_raw_block_fd(fd, dst + i, blk) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int s64_restore_shadow_if_needed(int fd, const s64_super *sb, const s64_commit *c, int apply_restore) {
-    size_t bitmap_len = 0;
-    size_t inode_len = 0;
-    if (s64_bitmap_bytes(sb, &bitmap_len) != 0 ||
-        s64_inode_table_bytes(sb, &inode_len) != 0) {
-        return -1;
-    }
-    uint8_t *bitmap = calloc(1, bitmap_len);
-    uint8_t *inode_tbl = calloc(1, inode_len);
-    uint8_t *shadow_bitmap = calloc(1, bitmap_len);
-    uint8_t *shadow_inode_tbl = calloc(1, inode_len);
-    if (!bitmap || !inode_tbl || !shadow_bitmap || !shadow_inode_tbl) {
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
-        errno = ENOMEM;
-        return -1;
-    }
-
-    if (s64_read_bitmap_blocks_fd(fd, sb, bitmap) != 0 ||
-        s64_read_inode_blocks(fd, sb->inode_table_start, sb->inode_table_blocks, inode_tbl, inode_len) != 0 ||
-        s64_read_shadow_bitmap_blocks_fd(fd, sb, shadow_bitmap) != 0 ||
-        s64_read_inode_blocks(fd, sb->shadow_inode_start, sb->inode_table_blocks, shadow_inode_tbl, inode_len) != 0) {
-        s64_open_debugf("restore_shadow: read failed bitmap_start=%" PRIu64
-                        " inode_start=%" PRIu64 " shadow_bitmap_start=%" PRIu64
-                        " shadow_inode_start=%" PRIu64 " errno=%d",
-                        sb->bitmap_start, sb->inode_table_start,
-                        sb->shadow_bitmap_start, sb->shadow_inode_start, errno);
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
-        return -1;
-    }
-
-    uint32_t active_bitmap = s64_crc32c(0, bitmap, bitmap_len);
-    uint32_t active_inode  = s64_crc32c(0, inode_tbl, inode_len);
+    uint32_t active_bitmap = 0, active_inode = 0, sbm = 0, sino = 0;
+    if (s64_tables_crc(fd, sb, 0, &active_bitmap, &active_inode) != 0) return -1;
     if (active_bitmap == c->bitmap_crc32c && active_inode == c->inode_crc32c) {
-        s64_open_debugf("restore_shadow: active primary matches commit gen=%" PRIu32
-                        " bitmap_crc=0x%08x inode_crc=0x%08x",
-                        c->generation, active_bitmap, active_inode);
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
+        s64_open_debugf("restore_shadow: active primary matches commit gen=%" PRIu32, c->generation);
         return 0;
     }
-
-    uint32_t sbm  = s64_crc32c(0, shadow_bitmap, bitmap_len);
-    uint32_t sino = s64_crc32c(0, shadow_inode_tbl, inode_len);
+    if (s64_tables_crc(fd, sb, 1, &sbm, &sino) != 0) return -1;
     if (sbm != c->shadow_bitmap_crc32c || sino != c->shadow_inode_crc32c) {
-        s64_open_debugf("restore_shadow: CRC mismatch and no valid shadow fallback "
-                        "gen=%" PRIu32 " active(bm=0x%08x ino=0x%08x) "
-                        "expect_primary(bm=0x%08x ino=0x%08x) "
-                        "shadow(bm=0x%08x ino=0x%08x) "
-                        "expect_shadow(bm=0x%08x ino=0x%08x)",
-                        c->generation,
-                        active_bitmap, active_inode,
+        s64_open_debugf("restore_shadow: no match gen=%" PRIu32
+                        " active(bm=0x%08x ino=0x%08x) shadow(bm=0x%08x ino=0x%08x)"
+                        " expect_primary(bm=0x%08x ino=0x%08x) expect_shadow(bm=0x%08x ino=0x%08x)",
+                        c->generation, active_bitmap, active_inode, sbm, sino,
                         c->bitmap_crc32c, c->inode_crc32c,
-                        sbm, sino,
                         c->shadow_bitmap_crc32c, c->shadow_inode_crc32c);
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
         errno = EIO;
         return -1;
     }
-
-    if (!apply_restore) {
-        s64_open_debugf("restore_shadow: primary dirty; shadow valid in readonly path gen=%" PRIu32,
-                        c->generation);
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
-        return 0;
-    }
-
-    if (s64_write_bitmap_blocks_fd(fd, sb, shadow_bitmap) != 0 ||
-        s64_write_inode_blocks(fd, sb->inode_table_start, sb->inode_table_blocks, shadow_inode_tbl) != 0 ||
+    if (!apply_restore) return 0;
+    if (s64_region_copy(fd, sb->shadow_bitmap_start, sb->bitmap_start, sb->bitmap_blocks) != 0 ||
+        s64_region_copy(fd, sb->shadow_inode_start, sb->inode_table_start, sb->inode_table_blocks) != 0 ||
         fsync(fd) != 0) {
         s64_open_debugf("restore_shadow: writeback of shadow->primary failed errno=%d", errno);
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
         return -1;
     }
     s64_open_debugf("restore_shadow: restored shadow->primary gen=%" PRIu32, c->generation);
-    free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
     return 0;
 }
 
 static int s64_recover_if_active_shadow_coherent(int fd, const s64_super *sb) {
-    size_t bitmap_len = 0;
-    size_t inode_len = 0;
-    if (s64_bitmap_bytes(sb, &bitmap_len) != 0 ||
-        s64_inode_table_bytes(sb, &inode_len) != 0) {
+    uint32_t active_bitmap = 0, active_inode = 0, sbm = 0, sino = 0;
+    if (s64_tables_crc(fd, sb, 0, &active_bitmap, &active_inode) != 0 ||
+        s64_tables_crc(fd, sb, 1, &sbm, &sino) != 0) {
         return -1;
     }
-    uint8_t *bitmap = calloc(1, bitmap_len);
-    uint8_t *inode_tbl = calloc(1, inode_len);
-    uint8_t *shadow_bitmap = calloc(1, bitmap_len);
-    uint8_t *shadow_inode_tbl = calloc(1, inode_len);
-    if (!bitmap || !inode_tbl || !shadow_bitmap || !shadow_inode_tbl) {
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
-        errno = ENOMEM;
-        return -1;
-    }
-
-    if (s64_read_bitmap_blocks_fd(fd, sb, bitmap) != 0 ||
-        s64_read_inode_blocks(fd, sb->inode_table_start, sb->inode_table_blocks, inode_tbl, inode_len) != 0 ||
-        s64_read_shadow_bitmap_blocks_fd(fd, sb, shadow_bitmap) != 0 ||
-        s64_read_inode_blocks(fd, sb->shadow_inode_start, sb->inode_table_blocks, shadow_inode_tbl, inode_len) != 0) {
-        free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
-        return -1;
-    }
-
-    uint32_t active_bitmap = s64_crc32c(0, bitmap, bitmap_len);
-    uint32_t active_inode  = s64_crc32c(0, inode_tbl, inode_len);
-    uint32_t sbm           = s64_crc32c(0, shadow_bitmap, bitmap_len);
-    uint32_t sino          = s64_crc32c(0, shadow_inode_tbl, inode_len);
-    free(bitmap); free(inode_tbl); free(shadow_bitmap); free(shadow_inode_tbl);
-
     if (active_bitmap == sbm && active_inode == sino) {
         s64_open_debugf("recover: commit mismatch fallback accepted coherent active==shadow "
                         "(bm=0x%08x ino=0x%08x)", active_bitmap, active_inode);
@@ -845,14 +815,14 @@ static int s64_read_commit_pair(int fd, const s64_super *sb, s64_commit_pair *pa
 
     if (s64_commit_decode(&pair->a, block_a) == 0 &&
         pair->a.magic == S64_COMMIT_MAGIC &&
-        pair->a.version == S64_SUPER_VERSION &&
+        pair->a.version == sb->version &&
         pair->a.commit_crc32c == s64_commit_crc(&pair->a)) {
         pair->valid_a = 1;
     }
     if (pair->blockno_b != 0 &&
         s64_commit_decode(&pair->b, block_b) == 0 &&
         pair->b.magic == S64_COMMIT_MAGIC &&
-        pair->b.version == S64_SUPER_VERSION &&
+        pair->b.version == sb->version &&
         pair->b.commit_crc32c == s64_commit_crc(&pair->b)) {
         pair->valid_b = 1;
     }
@@ -897,7 +867,13 @@ int s64_fs_select_active_commit(int fd, const s64_super *sb, s64_commit *out) {
     return 0;
 }
 
-static int s64_recover_from_commit(int fd, const s64_super *sb, int apply_restore) {
+/* Recover to the newest commit whose tables check out. On success *gen_out is
+ * the newest valid generation on disk and *slot_out the slot recovery relied
+ * on, so the next checkpoint numbers past every existing commit and never
+ * overwrites the commit the mounted state depends on (the superblock copies
+ * of both are advisory and may lag after a crash). */
+static int s64_recover_from_commit(int fd, const s64_super *sb, int apply_restore,
+                                   uint32_t *gen_out, uint8_t *slot_out) {
     s64_commit_pair pair;
     if (s64_read_commit_pair(fd, sb, &pair) != 0) return -1;
 
@@ -921,29 +897,26 @@ static int s64_recover_from_commit(int fd, const s64_super *sb, int apply_restor
         errno = EIO;
         return -1;
     }
+    *gen_out = first->generation;
 
-    if (first && s64_restore_shadow_if_needed(fd, sb, first, apply_restore) == 0) {
-        s64_open_debugf("recover: selected commit gen=%" PRIu32 " succeeded", first->generation);
-        return 0;
+    const s64_commit *used = NULL;
+    if (s64_restore_shadow_if_needed(fd, sb, first, apply_restore) == 0) {
+        used = first;
+    } else if (second) {
+        s64_open_debugf("recover: commit gen=%" PRIu32 " failed errno=%d; trying gen=%" PRIu32,
+                        first->generation, errno, second->generation);
+        if (s64_restore_shadow_if_needed(fd, sb, second, apply_restore) == 0) used = second;
     }
-
-    if (second) {
-        int first_err = errno;
-        s64_open_debugf("recover: selected commit gen=%" PRIu32
-                        " failed errno=%d; trying fallback gen=%" PRIu32,
-                        first ? first->generation : 0, first_err, second->generation);
-        if (s64_restore_shadow_if_needed(fd, sb, second, apply_restore) == 0) {
-            s64_open_debugf("recover: fallback commit gen=%" PRIu32 " succeeded", second->generation);
-            return 0;
+    if (!used) {
+        if (s64_recover_if_active_shadow_coherent(fd, sb) != 0) {
+            errno = EIO;
+            return -1;
         }
-        s64_open_debugf("recover: fallback commit gen=%" PRIu32 " failed errno=%d",
-                        second->generation, errno);
+        used = first;
     }
-    if (s64_recover_if_active_shadow_coherent(fd, sb) == 0) {
-        return 0;
-    }
-    errno = EIO;
-    return -1;
+    *slot_out = (used == &pair.b) ? S64_COMMIT_SLOT_B : S64_COMMIT_SLOT_A;
+    s64_open_debugf("recover: using commit gen=%" PRIu32 " slot=%u", used->generation, (unsigned)*slot_out);
+    return 0;
 }
 
 static int s64_open_txn_classify(int fd, const s64_super *sb, int writable) {
@@ -975,52 +948,6 @@ static int s64_open_txn_classify(int fd, const s64_super *sb, int writable) {
     }
     if (cls == S64_TXN_CLASS_COMMITTED) return 0;
     return 0; /* INVALID: shadow restore already ran; treat as absent */
-}
-
-static int s64_txn_write_state(s64_fs *fs, uint32_t state, uint64_t txn_id, uint64_t parent_gen) {
-    uint64_t txn_blockno;
-    uint8_t block[S64_BLOCK_SIZE];
-    s64_txn_header txn;
-
-    if (!fs || fs->fd < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    txn_blockno = s64_sb_txn_blockno(&fs->sb);
-    if (txn_blockno == 0) {
-        return 0;
-    }
-    memset(&txn, 0, sizeof(txn));
-    txn.magic = S64_TXN_MAGIC;
-    txn.txn_id = txn_id;
-    txn.parent_checkpoint_gen = parent_gen;
-    txn.kind = S64_TXN_KIND_EXTEND;
-    txn.state = state;
-    txn.crc32c = s64_txn_crc(&txn);
-    s64_txn_encode_block(block, &txn);
-    if (s64_write_raw_block_fd(fs->fd, txn_blockno, block) != 0) {
-        return -1;
-    }
-    return 0;
-}
-
-static int s64_txn_clear_block(s64_fs *fs) {
-    uint8_t zero[S64_BLOCK_SIZE];
-    uint64_t txn_blockno;
-
-    if (!fs || fs->fd < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    txn_blockno = s64_sb_txn_blockno(&fs->sb);
-    if (txn_blockno == 0) {
-        return 0;
-    }
-    memset(zero, 0, sizeof(zero));
-    if (s64_write_raw_block_fd(fs->fd, txn_blockno, zero) != 0) {
-        return -1;
-    }
-    return 0;
 }
 
 /* Single source of truth for Slim64FS on-disk layout geometry.
@@ -1483,7 +1410,7 @@ int s64_fs_open(s64_fs *fs, const char *path) {
         errno = EINVAL;
         return -1;
     }
-    if (sb.version != S64_SUPER_VERSION) {
+    if (!s64_version_supported(sb.version)) {
         s64_open_debugf("open: unsupported superblock version=%u expected=%u",
                         sb.version, (unsigned)S64_SUPER_VERSION);
         close(fd);
@@ -1510,7 +1437,9 @@ int s64_fs_open(s64_fs *fs, const char *path) {
         return -1;
     }
 
-    if (s64_recover_from_commit(fd, &sb, 1) != 0) {
+    uint32_t newest_gen = 0;
+    uint8_t recovered_slot = S64_COMMIT_SLOT_A;
+    if (s64_recover_from_commit(fd, &sb, 1, &newest_gen, &recovered_slot) != 0) {
         int err = errno;
         s64_open_debugf("open: recover_from_commit failed errno=%d", err);
         close(fd);
@@ -1524,6 +1453,8 @@ int s64_fs_open(s64_fs *fs, const char *path) {
         return -1;
     }
 
+    sb.generation = newest_gen;
+    s64_sb_set_active_commit_slot_hint(&sb, recovered_slot);
     fs->fd = fd;
     fs->readonly = 0;
     fs->sb = sb;
@@ -1575,7 +1506,7 @@ int s64_fs_open_readonly(s64_fs *fs, const char *path) {
         errno = EINVAL;
         return -1;
     }
-    if (sb.version != S64_SUPER_VERSION) {
+    if (!s64_version_supported(sb.version)) {
         close(fd);
         errno = ENOTSUP;
         return -1;
@@ -1596,7 +1527,9 @@ int s64_fs_open_readonly(s64_fs *fs, const char *path) {
         return -1;
     }
 
-    if (s64_recover_from_commit(fd, &sb, 0) != 0) {
+    uint32_t newest_gen = 0;
+    uint8_t recovered_slot = S64_COMMIT_SLOT_A;
+    if (s64_recover_from_commit(fd, &sb, 0, &newest_gen, &recovered_slot) != 0) {
         int err = errno;
         close(fd);
         errno = err;
@@ -1609,6 +1542,8 @@ int s64_fs_open_readonly(s64_fs *fs, const char *path) {
         return -1;
     }
 
+    sb.generation = newest_gen;
+    s64_sb_set_active_commit_slot_hint(&sb, recovered_slot);
     fs->fd = fd;
     fs->readonly = 1;
     fs->sb = sb;
@@ -1632,12 +1567,60 @@ void s64_fs_close(s64_fs *fs) {
     fs->bitmap_dirty = NULL;
     fs->bitmap_dirty_len = 0;
     fs->bitmap_dirty_any = 0;
+    free(fs->pending_free);
+    fs->pending_free = NULL;
+    fs->pending_free_count = 0;
     if (fs->fd >= 0) {
         close(fs->fd);
     }
     fs->fd = -1;
 }
 
+/* Write one commit record to the slot the mounted state does not depend on,
+ * then make it durable. Each call advances the generation and flips the slot. */
+static int s64_publish_commit(s64_fs *fs, uint32_t bm_crc, uint32_t ino_crc,
+                              uint32_t shadow_bm_crc, uint32_t shadow_ino_crc) {
+    s64_commit c;
+    memset(&c, 0, sizeof(c));
+    c.magic = S64_COMMIT_MAGIC;
+    c.version = fs->sb.version;
+    c.generation = fs->sb.generation + 1u;
+    c.bitmap_crc32c = bm_crc;
+    c.inode_crc32c = ino_crc;
+    c.shadow_bitmap_crc32c = shadow_bm_crc;
+    c.shadow_inode_crc32c = shadow_ino_crc;
+    c.commit_crc32c = s64_commit_crc(&c);
+
+    uint8_t blk[S64_BLOCK_SIZE];
+    memset(blk, 0, sizeof(blk));
+    s64_commit_encode(blk, &c);
+    uint64_t dst = s64_sb_commit_block_a(&fs->sb);
+    uint8_t slot = S64_COMMIT_SLOT_A;
+    if (s64_sb_commit_block_b(&fs->sb) != 0 &&
+        s64_sb_active_commit_slot_hint(&fs->sb) == S64_COMMIT_SLOT_A) {
+        dst = s64_sb_commit_block_b(&fs->sb);
+        slot = S64_COMMIT_SLOT_B;
+    }
+    if (s64_fs_write_block(fs, dst, blk) != 0 || fsync(fs->fd) != 0) return -1;
+    fs->sb.generation = c.generation;
+    s64_sb_set_active_commit_slot_hint(&fs->sb, slot);
+    return 0;
+}
+
+/*
+ * Checkpoint protocol. There is one shadow area, so it must never be the only
+ * recovery source while it is being rewritten:
+ *   1. fsync the primary (it is written through, so it is complete).
+ *   2. Commit N+1: primary = current tables, shadow = the untouched old shadow.
+ *      From here the primary itself is committed state.
+ *   3. Copy only the blocks where primary and shadow differ; fsync.
+ *   4. Commit N+2 (other slot): shadow = primary. Later writes to the primary
+ *      are covered by this shadow again.
+ * A crash anywhere lands on commit N (old shadow intact), N+1 (primary
+ * unchanged — nothing mutates it during a checkpoint) or N+2. Tables are
+ * streamed block by block; I/O is two reads of the tables plus the changed
+ * blocks, not a full rewrite of both copies.
+ */
 int s64_fs_checkpoint(s64_fs *fs) {
     if (!fs || fs->fd < 0) {
         errno = EINVAL;
@@ -1648,116 +1631,68 @@ int s64_fs_checkpoint(s64_fs *fs) {
         return -1;
     }
 
-    size_t bitmap_len = 0;
-    size_t inode_len = 0;
-    if (s64_bitmap_bytes(&fs->sb, &bitmap_len) != 0 ||
-        s64_inode_table_bytes(&fs->sb, &inode_len) != 0) {
-        return -1;
-    }
-    uint8_t *bitmap = calloc(1, bitmap_len);
-    uint8_t *inode_tbl = calloc(1, inode_len);
-    if (!bitmap || !inode_tbl) {
-        free(bitmap); free(inode_tbl);
+    const uint64_t src[2] = { fs->sb.bitmap_start, fs->sb.inode_table_start };
+    const uint64_t dst[2] = { fs->sb.shadow_bitmap_start, fs->sb.shadow_inode_start };
+    const uint64_t len[2] = { fs->sb.bitmap_blocks, fs->sb.inode_table_blocks };
+    uint32_t pcrc[2] = { 0, 0 };
+    uint32_t scrc[2] = { 0, 0 };
+    uint8_t pblk[S64_BLOCK_SIZE];
+    uint8_t sblk[S64_BLOCK_SIZE];
+
+    /* One bit per metadata block that differs from its shadow copy. */
+    uint8_t *diff = (uint8_t *)calloc(1, (size_t)((len[0] + len[1]) / 8u + 1u));
+    if (!diff) {
         errno = ENOMEM;
         return -1;
     }
-
-    if (s64_txn_clear_block(fs) != 0) {
-        free(bitmap); free(inode_tbl);
-        return -1;
-    }
-
-    if (s64_read_bitmap(fs, bitmap, bitmap_len) != 0) { free(bitmap); free(inode_tbl); return -1; }
-    if (s64_read_inode_blocks(fs->fd, fs->sb.inode_table_start, fs->sb.inode_table_blocks,
-                              inode_tbl, inode_len) != 0) {
-        free(bitmap); free(inode_tbl);
-        return -1;
-    }
-
-    /* Write shadow copies. */
-    if (s64_write_shadow_bitmap_blocks_fd(fs->fd, &fs->sb, bitmap) != 0) { free(bitmap); free(inode_tbl); return -1; }
-    if (s64_write_inode_blocks(fs->fd, fs->sb.shadow_inode_start, fs->sb.inode_table_blocks, inode_tbl) != 0) {
-        free(bitmap); free(inode_tbl);
-        return -1;
-    }
-    /* Seal the shadow before publishing a new commit record. */
-    if (fsync(fs->fd) != 0) {
-        free(bitmap); free(inode_tbl);
-        return -1;
-    }
-
-    s64_commit c;
-    memset(&c, 0, sizeof(c));
-    c.magic = S64_COMMIT_MAGIC;
-    c.version = S64_SUPER_VERSION;
-    c.generation = ++fs->sb.generation;
-    c.bitmap_crc32c        = s64_crc32c(0, bitmap, bitmap_len);
-    c.inode_crc32c         = s64_crc32c(0, inode_tbl, inode_len);
-    c.shadow_bitmap_crc32c = c.bitmap_crc32c;
-    c.shadow_inode_crc32c  = c.inode_crc32c;
-    c.commit_crc32c        = s64_commit_crc(&c);
-
-    uint8_t *commit_block = (uint8_t *)calloc(1, S64_BLOCK_SIZE);
-    if (!commit_block) {
-        free(bitmap); free(inode_tbl);
-        errno = ENOMEM;
-        return -1;
-    }
-    s64_commit_encode(commit_block, &c);
-    const uint64_t block_a = s64_sb_commit_block_a(&fs->sb);
-    const uint64_t block_b = s64_sb_commit_block_b(&fs->sb);
-    const uint8_t active_hint = s64_sb_active_commit_slot_hint(&fs->sb);
-    uint64_t commit_dst = block_a;
-    uint8_t new_hint = S64_COMMIT_SLOT_A;
-    if (block_b != 0) {
-        if (active_hint == S64_COMMIT_SLOT_B) {
-            commit_dst = block_a;
-            new_hint = S64_COMMIT_SLOT_A;
-        } else {
-            commit_dst = block_b;
-            new_hint = S64_COMMIT_SLOT_B;
+    uint64_t ndiff = 0;
+    for (int r = 0, k = 0; r < 2; ++r) {
+        for (uint64_t i = 0; i < len[r]; ++i, ++k) {
+            if (s64_read_raw_block_fd(fs->fd, src[r] + i, pblk) != 0 ||
+                s64_read_raw_block_fd(fs->fd, dst[r] + i, sblk) != 0) {
+                free(diff);
+                return -1;
+            }
+            pcrc[r] = s64_crc32c(pcrc[r], pblk, S64_BLOCK_SIZE);
+            scrc[r] = s64_crc32c(scrc[r], sblk, S64_BLOCK_SIZE);
+            if (memcmp(pblk, sblk, S64_BLOCK_SIZE) != 0) {
+                s64_bm_set(diff, (uint64_t)k);
+                ndiff++;
+            }
         }
     }
-    if (s64_fs_write_block(fs, commit_dst, commit_block) != 0) {
-        free(commit_block);
-        free(bitmap); free(inode_tbl);
+
+    if (fsync(fs->fd) != 0 ||
+        s64_publish_commit(fs, pcrc[0], pcrc[1], scrc[0], scrc[1]) != 0) {
+        free(diff);
         return -1;
     }
-    free(commit_block);
-    s64_sb_set_active_commit_slot_hint(&fs->sb, new_hint);
 
-    /*
-     * Persist superblock after commit publication so on-disk super generation
-     * and active-slot hint remain coherent with the authoritative commit record.
-     */
-    {
-        uint8_t sb_disk[S64_DISK_SUPER_SIZE];
-        fs->sb.sb_crc32c = s64_super_crc(&fs->sb);
-        s64_super_encode(sb_disk, &fs->sb);
-        if (s64_pwrite_all(fs->fd, sb_disk, S64_DISK_SUPER_SIZE, 0) != 0) {
-            free(bitmap); free(inode_tbl);
+    if (ndiff > 0) {
+        for (int r = 0, k = 0; r < 2; ++r) {
+            for (uint64_t i = 0; i < len[r]; ++i, ++k) {
+                if (!s64_bm_test(diff, (uint64_t)k)) continue;
+                if (s64_read_raw_block_fd(fs->fd, src[r] + i, pblk) != 0 ||
+                    s64_write_raw_block_fd(fs->fd, dst[r] + i, pblk) != 0) {
+                    free(diff);
+                    return -1;
+                }
+            }
+        }
+        if (fsync(fs->fd) != 0 ||
+            s64_publish_commit(fs, pcrc[0], pcrc[1], pcrc[0], pcrc[1]) != 0) {
+            free(diff);
             return -1;
         }
     }
+    free(diff);
 
-    if (fsync(fs->fd) != 0) {
-        free(bitmap); free(inode_tbl);
-        return -1;
-    }
+    /* The superblock is not rewritten: its only mutable fields (generation,
+     * slot hint) are advisory and open derives both from the commit records.
+     * Written once at format, it can no longer be torn by a crash (July O5). */
 
-    /* Promote shadows to primaries so slim64fs-check can verify the image
-     * without needing to understand the shadow protocol. If killed here,
-     * the commit record (already on disk) authorises the shadows, and
-     * recovery at next mount promotes them again from the valid shadow copy. */
-    if (s64_write_bitmap_blocks_fd(fs->fd, &fs->sb, bitmap) != 0 ||
-        s64_write_inode_blocks(fs->fd, fs->sb.inode_table_start,
-                               fs->sb.inode_table_blocks, inode_tbl) != 0 ||
-        fsync(fs->fd) != 0) {
-        free(bitmap); free(inode_tbl);
-        return -1;
-    }
-
-    free(bitmap); free(inode_tbl);
+    /* The freed blocks are no longer referenced by any recoverable state. */
+    s64_release_pending_frees(fs);
     return 0;
 }
 
@@ -1780,21 +1715,23 @@ int s64_fs_count_free_blocks(const s64_fs *fs, uint64_t *free_out) {
     /* Cache miss (first call, or the bitmap was just reloaded from disk):
      * popcount once, then every s64_bm_cache_set/clear keeps it current
      * incrementally instead of rescanning the whole bitmap per statfs. */
+    /* Blocks awaiting release at the next checkpoint are not allocatable yet. */
     const uint8_t *bitmap = mfs->bitmap_cache;
+    const uint8_t *pending = mfs->pending_free;
     uint64_t start = fs->sb.alloc_start;
     uint64_t end = fs->sb.total_blocks;
     uint64_t used = 0;
     uint64_t b = start;
     while (b < end && (b % 8u) != 0u) {
-        used += (uint64_t)(s64_bm_test(bitmap, b) != 0);
+        used += (uint64_t)s64_bm_busy(mfs, b);
         b++;
     }
     while (b + 8u <= end) {
-        used += (uint64_t)__builtin_popcount((unsigned)bitmap[b / 8u]);
+        used += (uint64_t)__builtin_popcount((unsigned)(bitmap[b / 8u] | pending[b / 8u]));
         b += 8u;
     }
     while (b < end) {
-        used += (uint64_t)(s64_bm_test(bitmap, b) != 0);
+        used += (uint64_t)s64_bm_busy(mfs, b);
         b++;
     }
     mfs->free_blocks_cache = (end - start) - used;
@@ -1910,7 +1847,6 @@ int s64_fs_alloc_block(s64_fs *fs, uint64_t *blockno_out) {
     if (s64_bitmap_cache_ensure(fs) != 0) {
         return -1;
     }
-    uint8_t *bitmap = fs->bitmap_cache;
 
     uint64_t max_blocks = fs->sb.total_blocks;
     uint64_t reserved_end = fs->sb.shadow_inode_start + fs->sb.inode_table_blocks;
@@ -1937,7 +1873,7 @@ int s64_fs_alloc_block(s64_fs *fs, uint64_t *blockno_out) {
         uint64_t end   = scan_ends[pass];
         if (start >= end) continue;
         for (uint64_t b = start; b < end; ++b) {
-            if (!s64_bm_test(bitmap, b)) {
+            if (!s64_bm_busy(fs, b)) {
                 s64_bm_cache_set(fs, b);
                 if (s64_bitmap_cache_flush(fs) != 0) return -1;
                 fs->alloc_cursor = b + 1;
@@ -1975,7 +1911,7 @@ int s64_fs_free_block(s64_fs *fs, uint64_t blockno) {
         return -1;
     }
 
-    s64_bm_cache_clear(fs, blockno);
+    s64_bm_cache_free(fs, blockno);
     if (s64_bitmap_cache_flush(fs) != 0) {
         return -1;
     }
@@ -1998,7 +1934,6 @@ int s64_fs_alloc_run(s64_fs *fs, uint64_t count, uint64_t *first_block_out) {
     if (s64_bitmap_cache_ensure(fs) != 0) {
         return -1;
     }
-    uint8_t *bitmap = fs->bitmap_cache;
 
     uint64_t max_blocks = fs->sb.total_blocks;
     if (count > max_blocks) {
@@ -2019,7 +1954,7 @@ int s64_fs_alloc_run(s64_fs *fs, uint64_t count, uint64_t *first_block_out) {
         /* Check if [b, b+count) is all free. */
         int ok = 1;
         for (uint64_t j = 0; j < count; ++j) {
-            if (s64_bm_test(bitmap, b + j)) {
+            if (s64_bm_busy(fs, b + j)) {
                 ok = 0;
                 /* Skip past this used bit (accounting for outer-loop ++b). */
                 b += (j + 1u);
@@ -2051,7 +1986,6 @@ int s64_fs_find_run(s64_fs *fs, uint64_t count, uint64_t *first_out) {
         return -1;
     }
     if (s64_bitmap_cache_ensure(fs) != 0) return -1;
-    uint8_t *bitmap = fs->bitmap_cache;
 
     uint64_t start = fs->sb.alloc_start;
     uint64_t end   = fs->sb.alloc_start + fs->sb.alloc_len;
@@ -2064,7 +1998,7 @@ int s64_fs_find_run(s64_fs *fs, uint64_t count, uint64_t *first_out) {
     for (uint64_t b = start; b <= end - count; ++b) {
         int ok = 1;
         for (uint64_t j = 0; j < count; ++j) {
-            if (s64_bm_test(bitmap, b + j)) {
+            if (s64_bm_busy(fs, b + j)) {
                 ok = 0;
                 b += (j + 1u);
                 b--;
@@ -2145,6 +2079,43 @@ int s64_fs_read_data_block(const s64_fs *fs, uint64_t blockno,
     return 0;
 }
 
+/* Pick blocks for `want`: the first free run that fits, scanning from the
+ * allocation cursor and wrapping once; if none fits, the largest run seen
+ * (the caller loops for the rest). Stopping at the first fit keeps sequential
+ * appends O(1) instead of scanning to the end of the volume. */
+static int s64_find_free_run(s64_fs *fs, uint64_t want, uint64_t *start_out, uint64_t *len_out) {
+    uint64_t lo = fs->sb.alloc_start;
+    uint64_t hi = fs->sb.alloc_start + fs->sb.alloc_len;
+    if (hi > fs->sb.total_blocks) hi = fs->sb.total_blocks;
+    uint64_t cur = fs->alloc_cursor;
+    if (cur < lo || cur >= hi) cur = lo;
+    const uint64_t range[2][2] = { { cur, hi }, { lo, cur } };
+    uint64_t best_start = 0, best_len = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        uint64_t run_start = 0, run_len = 0;
+        for (uint64_t b = range[pass][0]; b < range[pass][1]; ++b) {
+            if (s64_bm_busy(fs, b)) {
+                run_len = 0;
+                continue;
+            }
+            if (run_len++ == 0) run_start = b;
+            if (run_len > best_len) {
+                best_len = run_len;
+                best_start = run_start;
+            }
+            if (best_len >= want) goto found;
+        }
+    }
+    if (best_len == 0) {
+        errno = ENOSPC;
+        return -1;
+    }
+found:
+    *start_out = best_start;
+    *len_out = best_len < want ? best_len : want;
+    return 0;
+}
+
 int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t append_len) {
     if (!fs || fs->fd < 0 || ino == 0 || (!append_buf && append_len > 0)) {
         errno = EINVAL;
@@ -2185,14 +2156,6 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
         return -1;
     }
 
-    {
-        uint64_t txn_id = (uint64_t)fs->sb.generation + 1u;
-        uint64_t parent_gen = (uint64_t)fs->sb.generation;
-        if (s64_txn_write_state(fs, S64_TXN_STATE_PENDING, txn_id, parent_gen) != 0) {
-            return -1;
-        }
-    }
-
     s64_extent_rec alloc_ext[S64_EXT_TOTAL_MAX];
     uint16_t alloc_count = 0;
     memset(alloc_ext, 0, sizeof(alloc_ext));
@@ -2201,47 +2164,16 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
         if (s64_bitmap_cache_ensure(fs) != 0) {
             return -1;
         }
-        uint8_t *bitmap = fs->bitmap_cache;
-        uint64_t alloc_end = fs->sb.alloc_start + fs->sb.alloc_len;
-        if (alloc_end > fs->sb.total_blocks) alloc_end = fs->sb.total_blocks;
         uint64_t remain = delta_blocks;
 
         while (remain > 0) {
             uint64_t best_start = 0, best_len = 0;
-            /* Start scan from alloc_cursor (not always from alloc_start) so
-             * sequential allocation is O(1) amortized instead of O(n_total). */
-            uint64_t scan_starts[2] = { fs->alloc_cursor, fs->sb.alloc_start };
-            uint64_t scan_ends[2]   = { alloc_end,        fs->alloc_cursor   };
-            for (int pass = 0; pass < 2 && best_len == 0; ++pass) {
-                uint64_t start = scan_starts[pass];
-                uint64_t end   = scan_ends[pass];
-                if (start >= end) continue;
-                uint64_t run_start = 0, run_len = 0;
-                for (uint64_t b = start; b < end; ++b) {
-                    if (!s64_bm_test(bitmap, b)) {
-                        if (run_len == 0) run_start = b;
-                        run_len++;
-                    } else if (run_len > 0) {
-                        if (run_len > best_len) {
-                            best_len = run_len;
-                            best_start = run_start;
-                        }
-                        run_len = 0;
-                    }
-                    if (best_len >= remain) break;
-                }
-                if (run_len > best_len) {
-                    best_len = run_len;
-                    best_start = run_start;
-                }
-            }
-            if (best_len == 0) {
+            if (s64_find_free_run(fs, remain, &best_start, &best_len) != 0) {
                 for (uint16_t i = 0; i < alloc_count; ++i) {
                     for (uint64_t j = 0; j < alloc_ext[i].len; ++j) {
                         s64_bm_cache_clear(fs, alloc_ext[i].start + j);
                     }
                 }
-                errno = ENOSPC;
                 return -1;
             }
 
@@ -2267,7 +2199,6 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
                 s64_bm_cache_set(fs, best_start + i);
             }
             fs->alloc_cursor = best_start + take;
-            if (fs->alloc_cursor >= alloc_end) fs->alloc_cursor = fs->sb.alloc_start;
             remain -= take;
         }
 
@@ -2297,11 +2228,14 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
         }
     }
 
-    uint64_t overflow_block = old_overflow_block;
+    /* The overflow map is metadata the last checkpoint may reference: never
+     * rewrite it in place. Write a fresh block, switch the inode, then free the
+     * old one (deferred like every free). */
+    uint64_t overflow_block = 0;
     uint16_t inline_count = final_count > S64_EXT_INLINE_MAX ? S64_EXT_INLINE_MAX : final_count;
     uint16_t overflow_count = final_count > S64_EXT_INLINE_MAX
         ? (uint16_t)(final_count - S64_EXT_INLINE_MAX) : 0;
-    if (overflow_count > 0 && overflow_block == 0) {
+    if (overflow_count > 0) {
         if (s64_fs_alloc_block(fs, &overflow_block) != 0) {
             (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
             return -1;
@@ -2328,7 +2262,7 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
             if (alloc_count > 0) {
                 (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
             }
-            if (overflow_block != 0 && old_overflow_block == 0) {
+            if (overflow_block != 0) {
                 (void)s64_fs_free_block(fs, overflow_block);
             }
             errno = EIO;
@@ -2338,7 +2272,7 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
             if (alloc_count > 0) {
                 (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
             }
-            if (overflow_block != 0 && old_overflow_block == 0) {
+            if (overflow_block != 0) {
                 (void)s64_fs_free_block(fs, overflow_block);
             }
             return -1;
@@ -2351,7 +2285,7 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
             if (alloc_count > 0) {
                 (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
             }
-            if (overflow_block != 0 && old_overflow_block == 0) {
+            if (overflow_block != 0) {
                 (void)s64_fs_free_block(fs, overflow_block);
             }
             return -1;
@@ -2369,7 +2303,7 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
             if (alloc_count > 0) {
                 (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
             }
-            if (overflow_block != 0 && old_overflow_block == 0) {
+            if (overflow_block != 0) {
                 (void)s64_fs_free_block(fs, overflow_block);
             }
             return -1;
@@ -2381,7 +2315,7 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
         if (alloc_count > 0) {
             (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
         }
-        if (overflow_block != 0 && old_overflow_block == 0) {
+        if (overflow_block != 0) {
             (void)s64_fs_free_block(fs, overflow_block);
         }
         errno = EIO;
@@ -2393,7 +2327,7 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
         if (alloc_count > 0) {
             (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
         }
-        if (overflow_block != 0 && old_overflow_block == 0) {
+        if (overflow_block != 0) {
             (void)s64_fs_free_block(fs, overflow_block);
         }
         return -1;
@@ -2403,28 +2337,19 @@ int s64_fs_extend_file(s64_fs *fs, uint64_t ino, const void *append_buf, size_t 
     din.size = new_size;
     /* Stamp mtime here: the inode is being written anyway, so the FUSE layer
      * does not need a separate resolve/read/write round-trip per write op. */
-    {
-        uint64_t now = (uint64_t)time(NULL);
-        din.mtime_sec = now;
-        din.ctime_sec = now;
-    }
+    s64_inode_stamp(&din, S64_MODIFY);
     s64_extent_map_encode(&din, final_count ? final_ext : NULL, inline_count, overflow_count ? overflow_block : 0);
     if (s64_fs_write_inode(fs, ino, &din) != 0) {
         if (alloc_count > 0) {
             (void)s64_bitmap_clear_ranges(fs, alloc_ext, alloc_count);
         }
-        if (overflow_block != 0 && old_overflow_block == 0) {
+        if (overflow_block != 0) {
             (void)s64_fs_free_block(fs, overflow_block);
         }
         return -1;
     }
-
-    {
-        uint64_t txn_id = (uint64_t)fs->sb.generation + 1u;
-        uint64_t parent_gen = (uint64_t)fs->sb.generation;
-        if (s64_txn_write_state(fs, S64_TXN_STATE_COMMITTED, txn_id, parent_gen) != 0) {
-            return -1;
-        }
+    if (old_overflow_block != 0) {
+        (void)s64_fs_free_block(fs, old_overflow_block);
     }
 
     return 0;
@@ -2456,11 +2381,7 @@ int s64_fs_write_file_simple(s64_fs *fs, uint64_t ino, const void *buf, size_t l
     if (len == 0) {
         din.first_block = 0;
         din.size = 0;
-        {
-            uint64_t now = (uint64_t)time(NULL);
-            din.mtime_sec = now;
-            din.ctime_sec = now;
-        }
+        s64_inode_stamp(&din, S64_MODIFY);
         s64_extent_map_encode(&din, NULL, 0, 0);
         if (s64_fs_write_inode(fs, ino, &din) != 0) {
             return -1;
@@ -2488,43 +2409,20 @@ int s64_fs_write_file_simple(s64_fs *fs, uint64_t ino, const void *buf, size_t l
     if (s64_bitmap_cache_ensure(fs) != 0) {
         return -1;
     }
-    uint8_t *bitmap = fs->bitmap_cache;
 
     s64_extent_rec new_ext[S64_EXT_TOTAL_MAX];
     memset(new_ext, 0, sizeof(new_ext));
     uint16_t new_ext_count = 0;
     uint64_t remain = new_blocks;
-    uint64_t start = fs->sb.alloc_start;
-    uint64_t end = fs->sb.alloc_start + fs->sb.alloc_len;
-    if (end > fs->sb.total_blocks) end = fs->sb.total_blocks;
 
     while (remain > 0) {
         uint64_t best_start = 0, best_len = 0;
-        uint64_t run_start = 0, run_len = 0;
-        for (uint64_t b = start; b < end; ++b) {
-            if (!s64_bm_test(bitmap, b)) {
-                if (run_len == 0) run_start = b;
-                run_len++;
-            } else if (run_len > 0) {
-                if (run_len > best_len) {
-                    best_len = run_len;
-                    best_start = run_start;
-                }
-                run_len = 0;
-            }
-            if (best_len >= remain) break;
-        }
-        if (run_len > best_len) {
-            best_len = run_len;
-            best_start = run_start;
-        }
-        if (best_len == 0) {
+        if (s64_find_free_run(fs, remain, &best_start, &best_len) != 0) {
             for (uint16_t ce = 0; ce < new_ext_count; ++ce) {
                 for (uint64_t cb = 0; cb < new_ext[ce].len; ++cb) {
                     s64_bm_cache_clear(fs, new_ext[ce].start + cb);
                 }
             }
-            errno = ENOSPC;
             return -1;
         }
         uint64_t take = best_len > remain ? remain : best_len;
@@ -2557,6 +2455,7 @@ int s64_fs_write_file_simple(s64_fs *fs, uint64_t ino, const void *buf, size_t l
         for (uint64_t i = 0; i < take; ++i) {
             s64_bm_cache_set(fs, best_start + i);
         }
+        fs->alloc_cursor = best_start + take;
         remain -= take;
     }
 
@@ -2609,11 +2508,7 @@ int s64_fs_write_file_simple(s64_fs *fs, uint64_t ino, const void *buf, size_t l
     /* Step 3: update inode to point to new map. */
     din.first_block = new_ext[0].start;
     din.size        = (uint64_t)len;
-    {
-        uint64_t now = (uint64_t)time(NULL);
-        din.mtime_sec = now;
-        din.ctime_sec = now;
-    }
+    s64_inode_stamp(&din, S64_MODIFY);
     s64_extent_map_encode(&din, new_ext, inline_count, overflow_block);
     if (s64_fs_write_inode(fs, ino, &din) != 0) {
         s64_extent_rec cleanup[S64_EXT_TOTAL_MAX + 1u];
@@ -2726,12 +2621,35 @@ int s64_fs_write_file_inplace(s64_fs *fs, uint64_t ino,
     if (rc == 0) {
         /* Stamp mtime with the inode block already cached — replaces the FUSE
          * layer's separate resolve/read/write mtime round-trip per write op. */
-        uint64_t now = (uint64_t)time(NULL);
-        din.mtime_sec = now;
-        din.ctime_sec = now;
+        s64_inode_stamp(&din, S64_MODIFY);
         rc = s64_fs_write_inode(fs, ino, &din);
     }
     return rc;
+}
+
+/* V9.2 writers reserved the final 12 bytes. Never upgrade a mounted
+ * image implicitly, even on a metadata-only write or checkpoint. */
+static int decode_inode(const s64_fs *fs, s64_disk_inode *out, const uint8_t *raw) {
+    if (fs->sb.version != S64_VERSION_SECONDS) return s64_inode_decode(out, raw);
+    uint8_t legacy[S64_INODE_SIZE] = {0};
+    memcpy(legacy, raw, offsetof(s64_disk_inode, atime_nsec));
+    return s64_inode_decode(out, legacy);
+}
+
+static int encode_inode(const s64_fs *fs, uint8_t *raw, const s64_disk_inode *in) {
+    if (fs->sb.version == S64_VERSION_SECONDS) {
+        s64_disk_inode legacy = *in;
+        legacy.atime_nsec = legacy.mtime_nsec = legacy.ctime_nsec = 0;
+        s64_inode_encode(raw, &legacy);
+    } else {
+        if (in->atime_nsec >= 1000000000u || in->mtime_nsec >= 1000000000u ||
+            in->ctime_nsec >= 1000000000u) {
+            errno = EINVAL;
+            return -1;
+        }
+        s64_inode_encode(raw, in);
+    }
+    return 0;
 }
 
 int s64_fs_read_inode(const s64_fs *fs, uint64_t ino, s64_disk_inode *out) {
@@ -2760,7 +2678,7 @@ int s64_fs_read_inode(const s64_fs *fs, uint64_t ino, s64_disk_inode *out) {
     }
 
     size_t off = (size_t)in_blk * S64_INODE_SIZE;
-    return s64_inode_decode(out, mfs->inode_blk_cache + off);
+    return decode_inode(fs, out, mfs->inode_blk_cache + off);
 }
 
 int s64_fs_write_inode(const s64_fs *fs, uint64_t ino, const s64_disk_inode *in) {
@@ -2794,13 +2712,14 @@ int s64_fs_write_inode(const s64_fs *fs, uint64_t ino, const s64_disk_inode *in)
 
     size_t off = (size_t)in_blk * S64_INODE_SIZE;
     s64_disk_inode old;
-    if (s64_inode_decode(&old, mfs->inode_blk_cache + off) != 0) {
+    if (decode_inode(fs, &old, mfs->inode_blk_cache + off) != 0) {
         return -1;
     }
-    s64_inode_encode(mfs->inode_blk_cache + off, in);
+    if (encode_inode(fs, mfs->inode_blk_cache + off, in) != 0) return -1;
     mfs->inode_blk_cache_dirty = 1;
 
     if (s64_fs_write_block(fs, blkno, mfs->inode_blk_cache) != 0) {
+        mfs->inode_blk_cache_valid = 0; /* cache is ahead of disk: drop it */
         return -1;
     }
     mfs->inode_blk_cache_dirty = 0;
@@ -2848,13 +2767,14 @@ int s64_fs_write_inode_dsync(const s64_fs *fs, uint64_t ino, const s64_disk_inod
 
     size_t off = (size_t)in_blk * S64_INODE_SIZE;
     s64_disk_inode old;
-    if (s64_inode_decode(&old, mfs->inode_blk_cache + off) != 0) {
+    if (decode_inode(fs, &old, mfs->inode_blk_cache + off) != 0) {
         return -1;
     }
-    s64_inode_encode(mfs->inode_blk_cache + off, in);
+    if (encode_inode(fs, mfs->inode_blk_cache + off, in) != 0) return -1;
     mfs->inode_blk_cache_dirty = 1;
 
     if (s64_write_raw_block_fd_dsync(fs->fd, blkno, mfs->inode_blk_cache) != 0) {
+        mfs->inode_blk_cache_valid = 0; /* cache is ahead of disk: drop it */
         return -1;
     }
     mfs->inode_blk_cache_dirty = 0;

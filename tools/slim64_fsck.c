@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
         close(fd);
         return 1;
     }
-    if (sb.version != S64_SUPER_VERSION) {
+    if (!s64_version_supported(sb.version)) {
         fprintf(stderr, "fsck: unsupported version 0x%08x\n", (unsigned)sb.version);
         close(fd);
         return 1;
@@ -155,7 +155,7 @@ int main(int argc, char **argv) {
         goto print_summary;
     }
 
-    if (commit.magic != S64_COMMIT_MAGIC || commit.version != S64_SUPER_VERSION) {
+    if (commit.magic != S64_COMMIT_MAGIC || commit.version != sb.version) {
         fprintf(stderr, "fsck: invalid commit block magic/version\n");
         close(fd);
         return 1;
@@ -175,12 +175,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (commit.generation != sb.generation) {
-        fprintf(stderr, "fsck: generation mismatch sb=%u commit=%u\n",
-                (unsigned)sb.generation, (unsigned)commit.generation);
-        close(fd);
-        return 1;
-    }
+    /* superblock generation is advisory (V14.2); commits are authoritative */
 
     /* ── Bitmap CRC ── */
     {

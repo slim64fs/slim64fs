@@ -494,3 +494,51 @@ mount_time_before_ms: 57
 mount_time_after_ms:  99
 verdict:           PASS
 
+--- Jay Gate Run ---
+stage:             smoke
+timestamp:         20260923-235506
+git_commit:        72383a3
+kernel:            7.0.0-34-generic
+mount_opts:        slim64fs-fuse FUSE loopback image
+command:           slim64fs-bench --jay --jay-count 100 --jay-size 1M /tmp/slim64fs-jay-mnt
+log_dir:           logs/v9/jay_smoke_20260923-235506
+wall_clock_s:      21
+bench_exit:        0
+fsck_post_bench:   0
+fsck_post_cleanup: 0
+mount_time_before_ms: 56
+mount_time_after_ms:  56
+verdict:           PASS
+
+--- Jay Gate Run ---
+stage:             smoke
+timestamp:         20260924-105246
+git_commit:        fd07df6
+kernel:            7.0.0-34-generic
+mount_opts:        slim64fs-fuse FUSE loopback image
+command:           slim64fs-bench --jay --jay-count 100 --jay-size 1M /tmp/slim64fs-jay-mnt
+log_dir:           logs/v9/jay_smoke_20260924-105246
+wall_clock_s:      20
+bench_exit:        0
+fsck_post_bench:   0
+fsck_post_cleanup: 0
+mount_time_before_ms: 56
+mount_time_after_ms:  56
+verdict:           PASS
+
+--- Jay Gate Run ---
+stage:             smoke
+timestamp:         20261024-144450
+git_commit:        a6aeb84
+kernel:            7.0.0-38-generic
+mount_opts:        slim64fs-fuse FUSE loopback image
+command:           slim64fs-bench --jay --jay-count 100 --jay-size 1M /tmp/slim64fs-jay-mnt
+log_dir:           logs/v9/jay_smoke_20261024-144450
+wall_clock_s:      24
+bench_exit:        0
+fsck_post_bench:   0
+fsck_post_cleanup: 0
+mount_time_before_ms: 63
+mount_time_after_ms:  59
+verdict:           PASS
+

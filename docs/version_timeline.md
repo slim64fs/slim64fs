@@ -295,3 +295,85 @@ failures are that harness's own deliberate commit-block corruption injection,
 not a regression).
 
 src LOC = 7,489 (cloc)
+
+---
+
+## V14.2 — The Crash Bugs the Matrix Missed (2026-09-23 → 24)
+
+A fresh audit round — GPT-6, two DeepSeek passes, Qwen3.6-35B-A3B and Claude
+Opus 5.5 — ran against the same code, and every claim was then re-verified
+against the source before anything was fixed (`audit/20260923_consolidated_findings.md`).
+Eighteen held up. The rest were wrong, duplicated, or invented — including
+quoted code that does not exist in the tree. The rule that came out of it:
+**no runnable repro, no severity above Low.** Every inspection-only High in
+the round failed that test.
+
+The two that mattered were crash-consistency bugs the 310-trial crash matrix
+could not see, because they need a checkpoint, *then* more work, *then* a crash:
+
+- **Freed blocks were reused before the next checkpoint.** The committed state
+  still referenced them, so after a crash an `fsync`'d file could come back
+  holding another file's bytes — with valid CRCs — or a directory could point
+  at another directory's block and the card would refuse to mount. Reproduced
+  on the real FUSE binary with `kill -9`. Fixed: freed blocks wait for the next
+  checkpoint before they can be reallocated.
+- **A crash inside a checkpoint could brick the image.** There is one shadow
+  copy, and the checkpoint overwrote it before publishing the commit that named
+  it. Fixed without a format change: commit N+1 authorises the primary before
+  the shadow is touched, commit N+2 after. Killing the process after every
+  single write and fsync of a checkpoint: 0 bad states (the old code failed to
+  open at 63 of them).
+
+The same pass closed July's O5 by deletion — the superblock is now written once
+at format and never again, so a crash cannot tear it — and fixed sixteen more:
+extent-overflow copy-on-write, dirents that crossed block boundaries (which made
+the checker call healthy large directories corrupt), a crafted-image hang,
+directory-rename link counts and `..`, and error codes. It also paid down
+performance debt: a 4 KB append on a 16 GB volume went from 2.3 ms to 4 µs,
+an `fsync` on a 64 GiB volume from rewriting 260 MiB of metadata to a few KiB,
+and mount memory from 261 MiB to 1.2 MiB.
+
+Re-verified on the finished tree: crash matrix 310/0, fsstress crash loop
+100/100, `make verify` 78/0/3. Three stale test scripts that had silently
+stopped working since July were repaired along the way. Still open, and stated
+plainly in Known Limitations: no real power-loss testing on physical media yet.
+
+src LOC = 7,347 (cloc) — eighteen fixes, net −160 lines.
+
+---
+
+## V14.3 — The Crash You Get From Reading (2026-10-24)
+
+A DeepSeek source audit found the tree's first real memory-safety bug. A
+symlink whose target block could not be loaded kept its length but had no
+data, so `ls -l`, `cp -a` or `tar` reading the link made the daemon copy from
+address zero and die, taking every open file on the card with it. The image
+had to be crafted (or damaged) for it to happen, but reading should never be
+able to crash the mount. Now the link reads as an I/O error and everything
+else keeps working.
+
+Every finding was checked twice, the second time by running it against an
+unfixed build before fixing it. The same pass bounded the
+"small write, whole file in RAM" behaviour: a write that cannot fit now fails
+in 2 ms instead of copying gigabytes first, and the copy is no longer kept
+after a write that succeeds. It also made `create` stop truncating existing
+files, bounded directory loading by the data really on disk, deleted the last
+dead in-memory write path, and made `make` build the release profile by
+default. One audit claim (a checked-in `build/` directory) was simply wrong.
+One "fix" turned out to be a design requirement: `fsync` has to checkpoint the
+whole volume. That is now written down as the reason, not left as a TODO.
+
+Crash matrix re-run at ten times the V8.2 trial count: 3100/0. fsstress crash
+loop 100/100.
+
+src LOC = 7,268 (cloc) — eight findings closed, net −70 lines.
+
+### V14.4 — Nanosecond timestamps · 2026-12-13
+
+New V9.3 images record fractions of a second in the last 12 bytes of each
+128-byte inode. The driver still writes whole seconds on V9.2 images.
+File and directory timestamps survived sync and reopen in callback tests.
+A separate compatibility run used a V9.2 image from the previous formatter.
+
+Core size at V14.4 was 7,382 lines of code across 18 files, measured with
+`cloc src`. The figure includes the December checkpoint and lifecycle fixes.

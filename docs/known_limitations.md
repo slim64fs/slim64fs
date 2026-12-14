@@ -92,11 +92,11 @@ These entries document intentional design decisions made explicit in V10. Each e
 
 **Design rationale:** Slim64FS targets removable flash media in read-heavy ingest workloads (Jay: card offload; Chris: archival ingest). Updating `atime` on every read would require a checkpoint write for every read operation, adding inode I/O on the hot read path. On flash media this is measurable wear amplification with no benefit to the target workload. `atime` is not used by any Jay/Chris tool for correctness decisions. The policy is **noatime**: reads never update `atime`. This is equivalent to mounting with `-o noatime` and is the correct choice for the target use case.
 
-**Policy:** `atime` is NOT updated on `read(2)` or `readdir(3)`. The `atime` field in the inode reflects the last explicit `utimens(2)` call only.
+**Policy:** `atime` is NOT updated on `read(2)` or `readdir(3)`. V14.4 initializes access time at creation and preserves it on reads.
 
-**What does update atime:** Only an explicit `utimens(2)` / `utime(2)` call targeting the `atime` field. The FUSE `utimens` handler passes through to `s64_vfs_utimens_disk()` and persists the caller-supplied timestamp.
+**What does update atime:** After creation, only an explicit `utimens(2)` / `utime(2)` call targeting the `atime` field. The FUSE `utimens` handler passes through to `s64_vfs_utimens_disk()` and persists the caller-supplied timestamp.
 
-**Source:** `s64_vfs.c:3002` — the read path never writes the `atime` field. `atime` is only set via the `utimens` FUSE op.
+The V14.4 timestamp regression verifies that reading file data preserves an explicitly set access time, including its fractional part.
 
 **xfstests impact:** Tests that assert `st_atime` is updated after `read(2)` will FAIL or produce incorrect `stat` comparisons. These tests are expected to NOTRUN or FAIL under noatime mounts. The rationale is documented here: Slim64FS mounts as noatime by design. No xfstests test is skipped silently — any atime-dependent test failure is a known, expected consequence of this policy.
 
@@ -288,6 +288,14 @@ Append (`off == size`) and fully in-place (`end <= size`) writes are
 unaffected — they use `s64_fs_extend_file` / `s64_fs_write_file_inplace` and
 never materialize the file.
 
+**V14.3 bound (2026-10-24, audit A2):** the rewrite now checks free space
+first and fails `ENOSPC` before allocating or copying anything (a doomed 6 GiB
+hole-write: 1.55 s of copying → 2 ms). The payload is no longer kept as
+`file->data` after the write, so memory returns to baseline (a 4 KiB write at
+4 GiB into a 1 GiB file left 1.05 GB resident; now 2.4 MB). The transient peak
+is unchanged: the daemon still holds the full new size for the duration of the
+rewrite. Removing that needs hole extents (format change; deferred).
+
 **Artifact:** `spec/slim64fs_v14.md` §Claude Fable 5 finding #7,
 `logs/v14/v14.0-fable5-audit.ok`
 
@@ -316,6 +324,115 @@ gaps remain:
 **Coverage:** baby_xfstests 106 (16 ok / 17th refused).
 
 ---
+
+## V14.2 Audit Fixes (2026-09-23)
+
+### Freed space returns at the next checkpoint (Enshrined)
+
+A block freed after checkpoint N stays unallocatable until the next checkpoint
+publishes, because commit N may still reference it (audit G1: reusing it let
+a crash restore a file pointing at another file's data, or a directory
+pointing at another directory's block). Visible effects:
+
+- `statfs` (`df`) does not show space from `rm`/truncate until the next
+  `sync`/`fsync`/unmount.
+- If an allocation hits ENOSPC while frees are pending, the FUSE layer
+  (write, truncate, create, mkdir) publishes a checkpoint and retries once, provided
+  the dirty directories can still be written. A full or fragmented image
+  can still return `ENOSPC`.
+
+### Pre-V14.2 directories may straddle blocks (Enshrined)
+
+Writers before V14.2 let dirents cross 4088-byte block boundaries once a
+directory passed one block. The loader reads that layout. `slim64fs-check`
+parses per block (the spec rule) and reports such a directory as
+`BAD_DIRENT_RANGE`/`BAD_DIRENT_TAIL`, so do **not** run `fsck --repair` on an old
+card before mounting it once and making a change in each large directory. The
+next flush rewrites it in the spec layout.
+
+### Crash-safety coverage gaps (open, 2026-09-24)
+
+All crash testing — the V8 matrix (310/0), the fsstress loop (100/100) and the
+V14.2 checkpoint crash-point matrix — kills the *process*: every write already
+issued reaches the image. Nothing here has been tested against real power loss,
+where a device can drop or reorder writes still in its cache. The design relies
+on `fsync` ordering (checkpoint: fsync → commit → fsync → shadow → fsync →
+commit → fsync), which is correct if the device honours flushes; that has not
+been measured on physical media. Belongs with the next media re-baseline.
+
+**Superblock has no redundant copy.** Since V14.2 a crash can no longer tear it
+(it is never rewritten after format), but media damage to its 128 bytes still
+makes the image unmountable: open requires a valid superblock CRC. Every field
+except the advisory generation/hint is derivable from the image size via
+`s64_fs_compute_layout()`, so a fallback that rebuilds it and confirms the
+geometry against the commit records is possible without a format change; not
+implemented. `real_phase9_smoke.sh` Gate 5 hits this ~10% of runs (its random
+corruption lands on bytes 0–127 when `RANDOM % 100 == 0`, 10 runs): 3 FAILs,
+also on pre-V14.2 builds.
+
+Two classes of old image keep older exposures until they are refreshed:
+
+- **Images last written before V14.2** may commit dirlog chains. A crash of such
+  an image before its first V14.2 checkpoint can replay a stale chain on the
+  next mount, and stale cross-directory rename records can re-add a moved entry
+  in its old directory. The first V14.2 `sync`/unmount truncates every chain
+  inside the checkpoint; after that the committed state holds none.
+- **Legacy single-commit-slot images** (`commit_block_b == 0`, pre-dual-slot
+  layout) overwrite their only commit in place; a torn commit write leaves no
+  valid commit. No in-place conversion exists (`s64-migrate-v8-to-v9` does not
+  add slot B); reformat and copy the data to get dual slots.
+
+### Checkpoint still reads both tables in full
+
+The checkpoint writes only the metadata blocks that changed. It still reads
+the primary and shadow tables end to end to compute the commit CRCs: about
+2 × 130 MiB of reads at 64 GiB. Removing that needs per-block CRCs in the
+commit record (format change; deferred).
+
+---
+
+## V14.3 Audit Fixes (2026-10-24)
+
+Source: `audit/20261024_source_audit.md` (DeepSeek), verified and fixed in §8
+of the same file. Regression gate: `tools/run_v14_3_regressions.sh`.
+
+### Corrupt symlink reads as EIO (Fixed)
+
+A symlink inode whose payload cannot be loaded (no block, or a claimed size
+over one block) used to keep its size with no data, and `readlink` copied from
+NULL — killing the daemon. The loader now zeroes the size, `readlink` returns
+`EIO` for any symlink without a payload, and `symlink` refuses an empty target
+(`ENOENT`, as POSIX requires), so a valid link always has one.
+
+### `create` on an existing name opens it (Fixed, not reachable via the kernel)
+
+`create` used to truncate an existing file regardless of `O_TRUNC`. It now
+behaves like `open`: truncates only on `O_TRUNC` and keeps the file's mode and
+owner. The kernel holds the parent directory lock across lookup and create,
+so a second `CREATE` for the same name never arrives in practice (300
+concurrent-create trials lost no data even before the fix). This is a contract
+fix, not a field bug.
+
+### `fsync` is a whole-volume checkpoint (Enshrined)
+
+Any `fsync` flushes every dirty directory and publishes a checkpoint. That is
+required: a checkpoint commits the whole volume and truncates every dirlog, so
+committing with other directories still dirty would drop their entries.
+Per-file `fsync` would need per-directory commits (format change).
+
+---
+
+## December 2026 capacity and sync review
+
+The FUSE driver reports a smaller `f_bavail` than `f_bfree` to leave room for
+directory copies, logging and extent metadata. This budget changes with
+directory contents. It cannot guarantee a contiguous run or recover space
+on an already full image. Check every sync result. File and directory sync
+both flush the volume. Directory enumeration now uses libfuse buffering,
+which needs memory proportional to the listing.
+
+See the [checkpoint review](../audit/20261213_checkpoint_review.md) for
+the before and after results and test limits.
 
 ## See Also
 - [[durability_contract|Durability Contract]] — the contract these limitations bound

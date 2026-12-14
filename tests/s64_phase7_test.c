@@ -14,9 +14,6 @@
 #include "s64_txn.h"
 #include "s64_dirlog.h"
 
-extern int s64_dirent_validate_record(const uint8_t *block, size_t block_size, size_t offset,
-                                      uint16_t reclen, uint16_t namelen, uint8_t type);
-
 static int fail(const char *msg) {
     perror(msg);
     return 1;
@@ -47,6 +44,13 @@ static int expect_read(s64_vfs *vfs, const char *path, const char *want) {
     if (n < 0) return -1;
     if ((size_t)n != strlen(want)) return -1;
     return memcmp(buf, want, (size_t)n) == 0 ? 0 : -1;
+}
+
+static int expect_bytes(s64_vfs *vfs, const char *path, const char *want, size_t len) {
+    char buf[256];
+    ssize_t n = s64_vfs_read_file(vfs, path, buf, sizeof(buf));
+    if (n < 0 || (size_t)n != len) return -1;
+    return memcmp(buf, want, len) == 0 ? 0 : -1;
 }
 
 static int expect_read_at(s64_vfs *vfs, const char *path, off_t offset, const char *want) {
@@ -1277,13 +1281,13 @@ int main(void) {
 
     s64_inode *a = s64_vfs_resolve_path(&vfs, "/d/a");
     if (!a || a->size != 8) return fail("grown size");
-    if (memcmp((const char *)a->data, "hello\0\0\0", 8) != 0) return fail("grown zero fill");
+    if (expect_bytes(&vfs, "/d/a", "hello\0\0\0", 8) != 0) return fail("grown zero fill");
     if (!s64_vfs_resolve_path(&vfs, "/d//a")) return fail("repeated slash resolve");
 
     if (s64_vfs_write_file_at_disk(&vfs, &fs, "/d/a", "", 0, 3) != 0) return fail("zero-length write");
     a = s64_vfs_resolve_path(&vfs, "/d/a");
     if (!a || a->size != 8) return fail("zero-length write size");
-    if (memcmp((const char *)a->data, "hello\0\0\0", 8) != 0) return fail("zero-length write unchanged");
+    if (expect_bytes(&vfs, "/d/a", "hello\0\0\0", 8) != 0) return fail("zero-length write unchanged");
     if (s64_vfs_write_file_at_disk(&vfs, &fs, "/d/a", "", 0, 99) != 0)
         return fail("zero-length write past EOF");
     if (a->size != 8) return fail("zero-length write past EOF changed size");
@@ -1291,14 +1295,14 @@ int main(void) {
     if (s64_vfs_write_file_at_disk(&vfs, &fs, "/d/a", "Z", 1, 12) != 0) return fail("sparse write");
     a = s64_vfs_resolve_path(&vfs, "/d/a");
     if (!a || a->size != 13) return fail("sparse size");
-    if (memcmp((const char *)a->data, "hello\0\0\0\0\0\0\0Z", 13) != 0) return fail("sparse zero fill");
+    if (expect_bytes(&vfs, "/d/a", "hello\0\0\0\0\0\0\0Z", 13) != 0) return fail("sparse zero fill");
 
     if (s64_vfs_truncate_disk(&vfs, &fs, "/d/a", 0) != 0) return fail("truncate zero");
     if (expect_read(&vfs, "/d/a", "") != 0) return fail("truncate zero readback");
     if (s64_vfs_truncate_disk(&vfs, &fs, "/d/a", 8) != 0) return fail("regrow zero");
     a = s64_vfs_resolve_path(&vfs, "/d/a");
     if (!a || a->size != 8) return fail("regrow size");
-    if (memcmp((const char *)a->data, "\0\0\0\0\0\0\0\0", 8) != 0) return fail("regrow zero fill");
+    if (expect_bytes(&vfs, "/d/a", "\0\0\0\0\0\0\0\0", 8) != 0) return fail("regrow zero fill");
 
     if (s64_vfs_write_file_disk(&vfs, &fs, "/d/src", "src", 3) != 0) return fail("create /d/src");
     if (s64_vfs_write_file_disk(&vfs, &fs, "/d/dst", "dst", 3) != 0) return fail("create /d/dst");

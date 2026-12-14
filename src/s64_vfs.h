@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -17,11 +18,13 @@ typedef struct s64_vfs {
     uint64_t *free_inos;
     size_t    free_count;
     size_t    free_cap;
+    uint64_t metadata_reserve; /* Invalidated by directory mutations. */
 } s64_vfs;
 
 typedef int (*s64_vfs_readdir_cb)(const char *name, const struct stat *st, void *user);
 typedef int (*s64_vfs_readdir_at_cb)(const char *name, const struct stat *st, off_t next_off, void *user);
 
+uint64_t s64_vfs_metadata_reserve(s64_vfs *vfs);
 int s64_vfs_init(s64_vfs *vfs);
 void s64_vfs_destroy(s64_vfs *vfs);
 s64_inode *s64_vfs_resolve_path(s64_vfs *vfs, const char *path);
@@ -36,8 +39,6 @@ int s64_vfs_readdir(s64_vfs *vfs, const char *path, s64_vfs_readdir_cb cb, void 
 int s64_vfs_readdir_offset(s64_vfs *vfs, const char *path, uint64_t fh_ino,
                             off_t offset, s64_vfs_readdir_at_cb cb, void *user);
 int s64_vfs_exists(s64_vfs *vfs, const char *path);
-int s64_vfs_mkdir_p(s64_vfs *vfs, const char *path, uint64_t *ino_out);
-int s64_vfs_write_file(s64_vfs *vfs, const char *path, const void *buf, size_t len);
 ssize_t s64_vfs_read_file(s64_vfs *vfs, const char *path, void *buf, size_t maxlen);
 ssize_t s64_vfs_read_file_at(s64_vfs *vfs, const char *path, void *buf, size_t maxlen, off_t offset);
 int s64_vfs_write_file_disk(s64_vfs *vfs, s64_fs *fs, const char *path, const void *buf, size_t len);
@@ -51,6 +52,7 @@ int s64_vfs_symlink_disk(s64_vfs *vfs, s64_fs *fs, const char *target, const cha
 ssize_t s64_vfs_readlink_disk(s64_vfs *vfs, const char *path, char *buf, size_t size);
 int s64_vfs_chmod_disk(s64_vfs *vfs, s64_fs *fs, const char *path, uint16_t mode);
 int s64_vfs_chown_disk(s64_vfs *vfs, s64_fs *fs, const char *path, uint32_t uid, uint32_t gid);
+int s64_vfs_utimens_disk(s64_vfs *vfs, s64_fs *fs, const char *path, const struct timespec tv[2]);
 int s64_vfs_utime_disk(s64_vfs *vfs, s64_fs *fs, const char *path, uint64_t atime_sec, uint64_t mtime_sec);
 int s64_vfs_load_from_fs(s64_vfs *vfs, s64_fs *fs);
 /* Strict variant for the trusted mount path: an unreadable/oversized directory

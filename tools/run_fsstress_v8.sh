@@ -54,7 +54,7 @@ mkdir -p "$MNT" "$LOG_DIR"
 > "$LOG"
 
 mount_fuse() {
-    "$MKFS" "$IMG" --size 64M >/dev/null
+    "$MKFS" --force --size 64M "$IMG" >/dev/null   # disposable test image
     _fuse_start
 }
 

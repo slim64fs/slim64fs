@@ -19,6 +19,7 @@ verified against the current tree rather than repeated as new work.
 | S8 | Low | `UTIME_NOW`/`UTIME_OMIT` were stored as unsigned timestamp values | Fixed |
 | O4 | Medium | non-force format could truncate a random pre-existing file/symlink target | Fixed |
 | O1 | High | mount loader could allocate attacker-sized directory payloads and silently expose non-empty directories as empty | Quick mitigation fixed (fail-closed strict mount path); full streaming rewrite still open |
+| O5 | Medium | superblock rewritten in place at every checkpoint with no redundant copy | Fixed V14.2 (2026-09-24): superblock no longer rewritten after format |
 
 ## Estimated implementation size
 
@@ -42,7 +43,7 @@ pass is `+123/-73`.
 | O2 | ~`+85/-10` | Medium | Parent/reference accounting, cycle/type/duplicate validation |
 | O3 | ~`+110/-25` | Medium | By-inode read/write/truncate/setattr APIs and FUSE routing |
 | O4 | ~`+24/-8` | High | `lstat`/`O_NOFOLLOW`, existing-file refusal, post-open `fstat` |
-| O5 | ~`+180/-35` | Low | Redundant superblock protocol, recovery selection, format migration |
+| O5 | ~`+180/-35` | Low | Redundant superblock protocol, recovery selection, format migration (actual V14.2 fix: ~`+6/-20`, removed the rewrite instead) |
 
 ### S1. Referenced blocks could be returned to the allocator
 
@@ -132,7 +133,15 @@ Slim64FS superblock. `mkfs.slim64fs` without `--force` against a non-image file
 now exits 3 ("overwrite refused") and leaves the file's content untouched;
 `--force` still formats normally.
 
-### O5. Superblock publication has no redundant recovery copy (Medium, design)
+### O5. Superblock publication has no redundant recovery copy (Medium, design) — Fixed (V14.2, 2026-09-24)
+
+Fixed by removing the write instead of adding a copy: the checkpoint no longer
+rewrites the superblock. Its only mutable fields (generation, slot hint) are
+advisory, and open derives both from the commit records, so the superblock is
+immutable after format and a crash cannot tear it. The four tools that flagged
+superblock/commit generation mismatch as corruption no longer do.
+
+Original finding:
 
 Checkpoint commit records are dual-slot, but the superblock generation/hint is
 updated in place in the first 128 bytes. A torn superblock fails CRC before

@@ -14,9 +14,6 @@
 #include "s64_extent_map.h"
 #include "s64_dirlog.h"
 
-extern int s64_dirent_validate_record(const uint8_t *block, size_t block_size, size_t offset,
-                                      uint16_t reclen, uint16_t namelen, uint8_t type);
-
 /* Simple inode registry so we can map ino -> pointer. */
 #define S64_INODE_HT_BUCKETS 128u
 
@@ -27,7 +24,6 @@ typedef struct s64_inode_entry {
         uint8_t dir_dirty;
         uint32_t dir_dirty_ops;
         uint64_t dirlog_next_seq;
-        uint64_t dir_mut_seq;
         /* Tail block of this directory's dirlog chain (0 = unknown/none).
          * Fast-path hint for appends; reset whenever the chain is freed. */
         uint64_t dirlog_tail_block;
@@ -39,7 +35,6 @@ typedef struct {
     s64_inode_entry *buckets[S64_INODE_HT_BUCKETS];
 } s64_inode_table;
 
-static uint64_t s64_global_dir_mut_seq = 0;
 #ifdef S64_TESTING
 static int s64_test_fail_inode_table_add = 0;
 static int s64_test_fail_payload_alloc = 0;
@@ -103,6 +98,10 @@ static s64_inode *s64_inode_stage_new(s64_vfs *vfs, s64_inode_type type, s64_ino
         ino = vfs->meta.next_ino;
         if (ino == 0) {
             errno = EINVAL;
+            return NULL;
+        }
+        if (vfs->fs_view && ino > vfs->fs_view->sb.inode_count) {
+            errno = ENOSPC; /* inode table full */
             return NULL;
         }
         vfs->meta.next_ino = ino + 1u;
@@ -200,13 +199,24 @@ static s64_inode_entry *s64_get_entry(s64_vfs *vfs, uint64_t ino) {
     return s64_inode_table_get_entry(S64_IT(vfs), ino);
 }
 
-static void touch_dir_times(s64_fs *fs, s64_inode *dir) {
+/* Stamp a directory's mtime/ctime and adjust its link count (one per
+ * subdirectory ".." plus 2) in a single inode write. A directory never drops
+ * below 2 links. */
+static void touch_dir(s64_fs *fs, s64_inode *dir, int link_delta) {
     s64_disk_inode din;
     if (s64_fs_read_inode(fs, dir->ino, &din) == 0) {
-        uint64_t now = (uint64_t)time(NULL);
-        din.mtime_sec = now;
-        din.ctime_sec = now;
+        s64_inode_stamp(&din, S64_MODIFY);
+        if (link_delta > 0 && din.links < 0xFFFFu) din.links++;
+        if (link_delta < 0 && din.links > 2u) din.links--;
         (void)s64_fs_write_inode(fs, dir->ino, &din);
+    }
+}
+
+static void touch_ctime(s64_fs *fs, uint64_t ino) {
+    s64_disk_inode din;
+    if (s64_fs_read_inode(fs, ino, &din) == 0) {
+        s64_inode_stamp(&din, S64_CHANGE);
+        (void)s64_fs_write_inode(fs, ino, &din);
     }
 }
 
@@ -215,10 +225,54 @@ static void mark_dir_dirty(s64_vfs *vfs, s64_inode *dir) {
     s64_inode_entry *e = s64_get_entry(vfs, dir->ino);
     if (!e) return;
     e->rt.dir_dirty = 1u;
-    e->rt.dir_mut_seq = ++s64_global_dir_mut_seq;
+    vfs->metadata_reserve = 0;
     if (e->rt.dir_dirty_ops < UINT32_MAX) {
         e->rt.dir_dirty_ops++;
     }
+}
+
+/* Deleting a file needs a log block and a fresh run for its parent.
+ * Pending frees cannot fund that run until the checkpoint is published.
+ * Budget every dirty directory plus the largest possible next parent.
+ * Use the same padding bound as flush_dir_to_disk. */
+uint64_t s64_vfs_metadata_reserve(s64_vfs *vfs) {
+    if (vfs->metadata_reserve) return vfs->metadata_reserve;
+    const size_t usable = S64_BLOCK_DATA_SIZE - S64_DIRENT_HDR_SIZE - S64_NAME_MAX - 1u;
+    uint64_t dirty = 0, largest = 1;
+    s64_inode_table *t = S64_IT(vfs);
+    for (size_t b = 0; b < S64_INODE_HT_BUCKETS; b++) {
+        for (s64_inode_entry *e = t->buckets[b]; e; e = e->next) {
+            const s64_inode *dir = e->ptr;
+            if (dir->type != S64_INODE_DIR) continue;
+            uint64_t bytes = 2u * S64_DIRENT_HDR_SIZE + 5u;
+            for (size_t i = 0; i < dir->child_count; i++)
+                bytes += S64_DIRENT_HDR_SIZE + dir->children[i].namelen + 1u;
+            uint64_t blocks = bytes / usable + 1u;
+            if (blocks > largest) largest = blocks;
+            if (e->rt.dir_dirty) dirty += blocks;
+        }
+    }
+    vfs->metadata_reserve = dirty + largest + 1u;
+    return vfs->metadata_reserve;
+}
+
+/* Each live inode contributes at most one directory and one name.
+ * Avoid rescanning the tree on every create when space is plentiful. */
+static int budget_space(s64_vfs *vfs, s64_fs *fs, uint64_t blocks) {
+    uint64_t available;
+    if (s64_fs_count_free_blocks(fs, &available) != 0) return -1;
+    if (available > blocks && (available - blocks) / 4u > vfs->meta.next_ino)
+        return 0;
+    if (blocks + s64_vfs_metadata_reserve(vfs) > available) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return 0;
+}
+
+/* Allow an additional block for an extent map or directory growth. */
+static int check_space(s64_vfs *vfs, s64_fs *fs, uint64_t blocks) {
+    return budget_space(vfs, fs, blocks + 1u);
 }
 
 static uint64_t s64_dirlog_next_seq(s64_vfs *vfs, s64_inode *dir) {
@@ -261,7 +315,11 @@ static int s64_dirlog_append_namespace_with_seq(s64_vfs *vfs, s64_fs *fs, s64_in
                                     s64_dirlog_tail_cache_for(vfs, dir));
 }
 
-static int s64_dir_block_add(uint8_t *block, size_t *offset,
+/* Append one dirent. Records never cross a 4088-byte block (FORMAT.md §8):
+ * when the next record will not fit, the previous record's reclen absorbs the
+ * block's slack (ext2 style), so readers that step by reclen need no special
+ * padding rule. *last is the offset of the previous record. */
+static int s64_dir_block_add(uint8_t *block, size_t *offset, size_t *last,
                              size_t capacity,
                              uint64_t ino, uint8_t type,
                              const char *name) {
@@ -272,6 +330,12 @@ static int s64_dir_block_add(uint8_t *block, size_t *offset,
     }
 
     size_t reclen = S64_DIRENT_HDR_SIZE + namelen + 1u;
+    size_t room = S64_BLOCK_DATA_SIZE - (*offset % S64_BLOCK_DATA_SIZE);
+    if (reclen > room) {
+        uint16_t prev = s64_le16_get(block + *last + 8u);
+        s64_le16_put(block + *last + 8u, (uint16_t)(prev + room));
+        *offset += room;
+    }
     if (*offset + reclen > capacity) {
         errno = ENOSPC;
         return -1;
@@ -280,6 +344,7 @@ static int s64_dir_block_add(uint8_t *block, size_t *offset,
     if (s64_dirent_pack(block + *offset, capacity - *offset, ino, type, name, &written) != 0) {
         return -1;
     }
+    *last = *offset;
     *offset += written;
     return 0;
 }
@@ -319,33 +384,32 @@ static int s64_vfs_flush_dir_to_disk(s64_fs *fs, s64_inode *dir) {
     for (size_t i = 0; i < dir->child_count; ++i) {
         needed_bytes += S64_DIRENT_HDR_SIZE + (size_t)dir->children[i].namelen + 1u;
     }
-    if (needed_bytes == 0) {
-        needed_bytes = 1;
-    }
-    uint64_t needed_blocks = (needed_bytes + S64_BLOCK_DATA_SIZE - 1u) / S64_BLOCK_DATA_SIZE;
-    if (needed_blocks == 0) needed_blocks = 1;
-    size_t dirbuf_cap = (size_t)needed_blocks * S64_BLOCK_DATA_SIZE;
+    /* Every block but the last holds at least BLOCK_DATA_SIZE minus one
+     * maximal record of payload, which bounds the padded size. */
+    const size_t per_block = S64_BLOCK_DATA_SIZE - (S64_DIRENT_HDR_SIZE + S64_NAME_MAX + 1u);
+    size_t dirbuf_cap = (needed_bytes / per_block + 1u) * S64_BLOCK_DATA_SIZE;
     uint8_t *dirbuf = (uint8_t *)calloc(1, dirbuf_cap);
     if (!dirbuf) {
         errno = ENOMEM;
         return -1;
     }
-    size_t off = 0;
+    size_t off = 0, last = 0;
     uint64_t dotdot = dir->parent ? dir->parent->ino : dir->ino;
 
-    if (s64_dir_block_add(dirbuf, &off, dirbuf_cap, dir->ino, 2, ".") != 0 ||
-        s64_dir_block_add(dirbuf, &off, dirbuf_cap, dotdot, 2, "..") != 0) {
+    if (s64_dir_block_add(dirbuf, &off, &last, dirbuf_cap, dir->ino, 2, ".") != 0 ||
+        s64_dir_block_add(dirbuf, &off, &last, dirbuf_cap, dotdot, 2, "..") != 0) {
         free(dirbuf);
         return -1;
     }
 
     for (size_t i = 0; i < dir->child_count; ++i) {
         const s64_dirent *de = &dir->children[i];
-        if (s64_dir_block_add(dirbuf, &off, dirbuf_cap, de->ino, de->type, de->name) != 0) {
+        if (s64_dir_block_add(dirbuf, &off, &last, dirbuf_cap, de->ino, de->type, de->name) != 0) {
             free(dirbuf);
             return -1;
         }
     }
+    uint64_t needed_blocks = s64_data_blocks_for_size((uint64_t)off);
 
     uint64_t write_blkno = 0;
     if (s64_fs_find_run(fs, needed_blocks, &write_blkno) != 0) {
@@ -422,6 +486,7 @@ int s64_vfs_flush_all_dirty_dirs(s64_vfs *vfs, s64_fs *fs) {
     }
     s64_inode_table *t = S64_IT(vfs);
     int first_err = 0;
+    vfs->metadata_reserve = 0;
     for (size_t b = 0; b < S64_INODE_HT_BUCKETS; ++b) {
         for (s64_inode_entry *e = t->buckets[b]; e; e = e->next) {
             if (!e->ptr || e->ptr->type != S64_INODE_DIR || !e->rt.dir_dirty) continue;
@@ -430,7 +495,7 @@ int s64_vfs_flush_all_dirty_dirs(s64_vfs *vfs, s64_fs *fs) {
                 e->rt.dir_dirty = 0u;
                 e->rt.dir_dirty_ops = 0u;
             } else {
-                if (first_err == 0) first_err = rc;
+                if (first_err == 0) first_err = errno ? errno : EIO;
                 S64_DBG("[s64] flush_all_dirty_dirs: ino=%llu rc=%d\n",
                         (unsigned long long)e->ino, rc);
             }
@@ -441,7 +506,8 @@ int s64_vfs_flush_all_dirty_dirs(s64_vfs *vfs, s64_fs *fs) {
         assert_no_dirty_dirs(vfs);
 #endif
     }
-    return first_err;
+    if (first_err) { errno = first_err; return -1; }
+    return 0;
 }
 
 int s64_vfs_truncate_all_dirlogs(s64_vfs *vfs, s64_fs *fs) {
@@ -1191,7 +1257,10 @@ static int s64_path_split_next(const char **p_path, char *segment, size_t seg_ca
 }
 
 s64_inode *s64_vfs_resolve_path(s64_vfs *vfs, const char *path) {
-    if (!vfs || !path || path[0] != '/') return NULL;
+    if (!vfs || !path || path[0] != '/') {
+        errno = EINVAL;
+        return NULL;
+    }
     s64_inode *cur = s64_meta_get_root(&vfs->meta);
     if (!cur) return NULL;
     const char *p = path;
@@ -1237,9 +1306,9 @@ int s64_vfs_getattr_by_ino(s64_vfs *vfs, uint64_t ino, struct stat *st) {
     st->st_uid   = din.uid;
     st->st_gid   = din.gid;
     st->st_nlink = din.links; /* 0 for orphan (unlinked but open) */
-    st->st_atime = (time_t)din.atime_sec;
-    st->st_mtime = (time_t)din.mtime_sec;
-    st->st_ctime = (time_t)din.ctime_sec;
+    st->st_atim = (struct timespec){(time_t)din.atime_sec, (long)din.atime_nsec};
+    st->st_mtim = (struct timespec){(time_t)din.mtime_sec, (long)din.mtime_nsec};
+    st->st_ctim = (struct timespec){(time_t)din.ctime_sec, (long)din.ctime_nsec};
 
     switch (node->type) {
         case S64_INODE_DIR:
@@ -1259,7 +1328,7 @@ int s64_vfs_getattr_by_ino(s64_vfs *vfs, uint64_t ino, struct stat *st) {
             break;
     }
     st->st_blksize = S64_BLOCK_SIZE;
-    st->st_blocks  = (blkcnt_t)(((uint64_t)st->st_size + 511u) / 512u);
+    st->st_blocks = (blkcnt_t)(s64_data_blocks_for_size(din.size) * (S64_BLOCK_SIZE / 512u));
     return 0;
 }
 
@@ -1286,7 +1355,7 @@ int s64_vfs_release_orphan(s64_vfs *vfs, s64_fs *fs, uint64_t ino) {
 
     s64_debug_inode_death_precheck(vfs, fs, "inode_death_other", ino, 0, NULL);
     memset(&din, 0, sizeof(din));
-    (void)s64_fs_write_inode(fs, ino, &din);
+    if (s64_fs_write_inode(fs, ino, &din) != 0) return -1;
 
     s64_inode_table_remove(S64_IT(vfs), ino);
     s64_inode_destroy(node);
@@ -1320,9 +1389,9 @@ int s64_vfs_getattr(s64_vfs *vfs, const char *path, struct stat *st) {
     st->st_uid = din.uid;
     st->st_gid = din.gid;
     st->st_nlink = din.links ? din.links : 1;
-    st->st_atime = (time_t)din.atime_sec;
-    st->st_mtime = (time_t)din.mtime_sec;
-    st->st_ctime = (time_t)din.ctime_sec;
+    st->st_atim = (struct timespec){(time_t)din.atime_sec, (long)din.atime_nsec};
+    st->st_mtim = (struct timespec){(time_t)din.mtime_sec, (long)din.mtime_nsec};
+    st->st_ctim = (struct timespec){(time_t)din.ctime_sec, (long)din.ctime_nsec};
 
     switch (ino->type) {
         case S64_INODE_DIR:
@@ -1344,7 +1413,7 @@ int s64_vfs_getattr(s64_vfs *vfs, const char *path, struct stat *st) {
             break;
     }
     st->st_blksize = S64_BLOCK_SIZE;
-    st->st_blocks  = (blkcnt_t)(((uint64_t)st->st_size + 511u) / 512u);
+    st->st_blocks = (blkcnt_t)(s64_data_blocks_for_size(din.size) * (S64_BLOCK_SIZE / 512u));
 
     return 0;
 }
@@ -1462,116 +1531,6 @@ int s64_vfs_exists(s64_vfs *vfs, const char *path) {
     return s64_vfs_resolve_path(vfs, path) ? 1 : 0;
 }
 
-int s64_vfs_mkdir_p(s64_vfs *vfs, const char *path, uint64_t *ino_out) {
-    if (!vfs || !path || path[0] != '/') return -1;
-
-    s64_inode *cur = s64_meta_get_root(&vfs->meta);
-    if (!cur) return -1;
-
-    const char *p = path;
-    char seg[256];
-    for (;;) {
-        int split_rc = s64_path_split_next(&p, seg, sizeof(seg));
-        if (split_rc == 0) break;
-        if (split_rc < 0) return -1;
-        if (seg[0] == '\0') continue;
-
-        s64_inode *next = NULL;
-        size_t idx = 0;
-        if (s64_find_dirent_index(cur, seg, &idx)) {
-            next = s64_inode_table_get(S64_IT(vfs), cur->children[idx].ino);
-        }
-
-        if (!next) {
-            s64_inode *new_dir = s64_inode_stage_new(vfs, S64_INODE_DIR, cur);
-            if (!new_dir) return -1;
-            if (s64_inode_table_add(S64_IT(vfs), new_dir->ino, new_dir) != 0) {
-                (void)s64_vfs_push_free_ino(vfs, new_dir->ino);
-                s64_inode_destroy(new_dir);
-                return -1;
-            }
-            if (s64_upsert_child_sorted(cur, new_dir->ino, (uint8_t)S64_INODE_DIR, seg, NULL) != 0) {
-                s64_inode_table_unstage(vfs, new_dir);
-                return -1;
-            }
-            next = new_dir;
-        }
-
-        cur = next;
-    }
-
-    if (ino_out && cur) {
-        *ino_out = cur->ino;
-    }
-    return 0;
-}
-
-int s64_vfs_write_file(s64_vfs *vfs, const char *path, const void *buf, size_t len) {
-    if (!vfs || !path || path[0] != '/' || (!buf && len > 0)) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    /* Split dirname + basename. */
-    const char *last_slash = strrchr(path, '/');
-    if (!last_slash) return -1;
-    char dirpath[512];
-    if (last_slash == path) {
-        /* root directory */
-        strcpy(dirpath, "/");
-    } else {
-        size_t dlen = (size_t)(last_slash - path);
-        if (dlen >= sizeof(dirpath)) return -1;
-        memcpy(dirpath, path, dlen);
-        dirpath[dlen] = '\0';
-    }
-    const char *basename = last_slash + 1;
-    if (*basename == '\0') return -1;
-
-    uint64_t dir_ino = 0;
-    if (s64_vfs_mkdir_p(vfs, dirpath, &dir_ino) != 0) {
-        return -1;
-    }
-    s64_inode *dir = s64_inode_table_get(S64_IT(vfs), dir_ino);
-    if (!dir || dir->type != S64_INODE_DIR) return -1;
-
-    /* Check if file already exists. */
-    s64_inode *file = NULL;
-    size_t file_idx = 0;
-    if (s64_find_dirent_index(dir, basename, &file_idx)) {
-        file = s64_inode_table_get(S64_IT(vfs), dir->children[file_idx].ino);
-    }
-
-    int created_file = 0;
-    if (!file) {
-        s64_inode *staged = s64_inode_stage_new(vfs, S64_INODE_FILE, dir);
-        if (!staged) return -1;
-        if (s64_inode_table_add(S64_IT(vfs), staged->ino, staged) != 0) {
-            (void)s64_vfs_push_free_ino(vfs, staged->ino);
-            s64_inode_destroy(staged);
-            return -1;
-        }
-        if (s64_upsert_child_sorted(dir, staged->ino, (uint8_t)S64_INODE_FILE, basename, NULL) != 0) {
-            s64_inode_table_unstage(vfs, staged);
-            return -1;
-        }
-        file = staged;
-        created_file = 1;
-    }
-
-    if (s64_meta_write_file(file, buf, len) != 0) {
-        if (created_file) {
-            size_t idx = 0;
-            if (s64_find_dirent_index(dir, basename, &idx)) {
-                (void)s64_remove_child_index(dir, idx);
-            }
-            s64_inode_table_unstage(vfs, file);
-        }
-        return -1;
-    }
-    return 0;
-}
-
 ssize_t s64_vfs_read_file(s64_vfs *vfs, const char *path, void *buf, size_t maxlen) {
     return s64_vfs_read_file_at(vfs, path, buf, maxlen, 0);
 }
@@ -1664,8 +1623,11 @@ static int s64_vfs_write_inode_payload_disk(s64_fs *fs, s64_inode *file, void *n
         return -1;
     }
 
+    /* Do not retain the payload: a rewrite can be the whole file, and reads
+     * already go to disk when file->data is NULL (as after mount). */
+    free(new_data);
     free(file->data);
-    file->data = new_data;
+    file->data = NULL;
     file->size = len;
 
     /* mtime/ctime are stamped inside s64_fs_write_file_simple, where the
@@ -1712,6 +1674,9 @@ int s64_vfs_write_file_disk(s64_vfs *vfs, s64_fs *fs, const char *path, const vo
         return -1;
     }
 
+    uint64_t payload = s64_data_blocks_for_size(len);
+    if ((!file || len) && check_space(vfs, fs, payload + (file ? 0u : 2u)) != 0)
+        return -1;
     /* Reserve the payload before creating a namespace entry. */
     void *new_data = NULL;
     if (len > 0) {
@@ -1747,6 +1712,7 @@ int s64_vfs_write_file_disk(s64_vfs *vfs, s64_fs *fs, const char *path, const vo
         /* Initialize an on-disk inode for this file. */
         s64_disk_inode din;
         memset(&din, 0, sizeof(din));
+        s64_inode_stamp(&din, S64_CREATE);
         din.mode        = (uint16_t)(S_IFREG | 0644);
         din.links       = 1;
         din.uid         = 0;
@@ -1805,6 +1771,7 @@ int s64_vfs_write_file_disk(s64_vfs *vfs, s64_fs *fs, const char *path, const vo
         errno = err;
         return -1;
     }
+    if (created_file) touch_dir(fs, dir, 0);
     return 0;
 }
 
@@ -1838,6 +1805,8 @@ int s64_vfs_write_file_at_disk(s64_vfs *vfs, s64_fs *fs, const char *path,
     }
 
     if (len > 0 && off == file->size) {
+        uint64_t extra = s64_data_blocks_for_size(new_size) - s64_data_blocks_for_size(file->size);
+        if (check_space(vfs, fs, extra) != 0) return -1;
         if (s64_fs_extend_file(fs, file->ino, buf, len) != 0) {
             return -1;
         }
@@ -1859,6 +1828,7 @@ int s64_vfs_write_file_at_disk(s64_vfs *vfs, s64_fs *fs, const char *path,
     }
 
     char *merged = NULL;
+    if (check_space(vfs, fs, s64_data_blocks_for_size(new_size)) != 0) return -1;
     if (new_size > 0) {
         merged = (char *)calloc(1, new_size);
         if (!merged) {
@@ -1893,7 +1863,12 @@ int s64_vfs_truncate_disk(s64_vfs *vfs, s64_fs *fs, const char *path, uint64_t s
         return -1;
     }
 
+    if ((uint64_t)(size_t)size != size) {
+        errno = EFBIG; /* not representable in this build's size_t */
+        return -1;
+    }
     char *data = NULL;
+    if (size && check_space(vfs, fs, s64_data_blocks_for_size(size)) != 0) return -1;
     if (size > 0) {
         data = (char *)calloc(1, (size_t)size);
         if (!data) {
@@ -1946,8 +1921,10 @@ int s64_vfs_mkdir_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
      * embedded readers can size fixed traversal stacks; foreign images with
      * deeper trees are still read/tolerated. */
     {
+        /* Bounded walk: a malformed image can give the parent chain a cycle. */
         unsigned depth = 0;
-        for (const s64_inode *p = parent; p && p->parent; p = p->parent) depth++;
+        for (const s64_inode *p = parent; p && p->parent && depth <= S64_DIR_DEPTH_MAX;
+             p = p->parent) depth++;
         if (depth + 1u > S64_DIR_DEPTH_MAX) {
             errno = ENAMETOOLONG;
             return -1;
@@ -1964,6 +1941,7 @@ int s64_vfs_mkdir_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
             return -1;
     }
 
+    if (check_space(vfs, fs, 3) != 0) return -1;
     s64_inode *dir = s64_inode_stage_new(vfs, S64_INODE_DIR, parent);
     if (!dir) return -1;
     if (s64_inode_table_add(S64_IT(vfs), dir->ino, dir) != 0) {
@@ -2020,7 +1998,6 @@ int s64_vfs_mkdir_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
     free(blk);
 
     /* Initialize on-disk inode for directory. */
-    uint64_t now = (uint64_t)time(NULL);
     s64_disk_inode din;
     memset(&din, 0, sizeof(din));
     din.mode        = (uint16_t)(S_IFDIR | 0755);
@@ -2029,9 +2006,7 @@ int s64_vfs_mkdir_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
     din.gid         = 0;
     din.size        = (uint64_t)off;
     din.first_block = blkno;
-    din.atime_sec   = now;
-    din.mtime_sec   = now;
-    din.ctime_sec   = now;
+    s64_inode_stamp(&din, S64_CREATE);
 
     if (s64_fs_write_inode_dsync(fs, dir->ino, &din) != 0) {
         (void)s64_fs_free_block(fs, blkno);
@@ -2047,8 +2022,8 @@ int s64_vfs_mkdir_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
     if (s64_fs_read_inode(fs, parent->ino, &pdin) == 0) {
         if (pdin.links < 0xFFFFu) {
             pdin.links++;
-            pdin.mtime_sec = now;
-            pdin.ctime_sec = now;
+            pdin.mtime_sec = pdin.ctime_sec = din.ctime_sec;
+            pdin.mtime_nsec = pdin.ctime_nsec = din.ctime_nsec;
             if (s64_fs_write_inode(fs, parent->ino, &pdin) == 0) {
                 parent_link_incremented = 1;
             }
@@ -2165,6 +2140,7 @@ int s64_vfs_unlink_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
                 errno = EISDIR;
                 return -1;
             }
+            if (budget_space(vfs, fs, 0) != 0) return -1;
             if (s64_dirlog_append_namespace(vfs, fs, parent, child->ino, S64_DIROP_DELETE, basename) != 0) {
                 return -1;
             }
@@ -2229,6 +2205,7 @@ int s64_vfs_unlink_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
             s64_debug_verify_dir_lifecycle(vfs, fs, parent, parent->ino,
                                            "verify_after_unlink", 0, 0);
 
+            touch_dir(fs, parent, 0);
             mark_dir_dirty(vfs, parent);
             if (maybe_flush_dir(vfs, fs, parent) != 0) {
                 return -1;
@@ -2296,6 +2273,7 @@ int s64_vfs_rmdir_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
                 errno = ENOTEMPTY;
                 return -1;
             }
+            if (budget_space(vfs, fs, 0) != 0) return -1;
             if (s64_dirlog_append_namespace(vfs, fs, parent, child->ino, S64_DIROP_DELETE, basename) != 0) {
                 return -1;
             }
@@ -2356,18 +2334,7 @@ int s64_vfs_rmdir_disk(s64_vfs *vfs, s64_fs *fs, const char *path) {
                                            "verify_after_rmdir", 1, 0);
 
             /* Parent loses the ".." back-link from the removed child. */
-            s64_disk_inode pdin;
-            if (s64_fs_read_inode(fs, parent->ino, &pdin) == 0) {
-                if (parent->ino == fs->sb.root_ino) {
-                    /* Root starts at 2 and gains one link per subdir. */
-                    if (pdin.links > 2u) {
-                        pdin.links--;
-                    }
-                } else if (pdin.links > 0) {
-                    pdin.links--;
-                }
-                (void)s64_fs_write_inode(fs, parent->ino, &pdin);
-            }
+            touch_dir(fs, parent, -1);
 
             mark_dir_dirty(vfs, parent);
             if (maybe_flush_dir(vfs, fs, parent) != 0) {
@@ -2390,7 +2357,7 @@ int s64_vfs_rename_disk(s64_vfs *vfs, s64_fs *fs, const char *from, const char *
         errno = EINVAL;
         return -1;
     }
-    if (strcmp(from, to) == 0) return 0;
+
 
     /* Heap splitters: legal paths reach ~4 KB. The base pointers point into
      * the caller's from/to strings, so the parent copies can be freed as soon
@@ -2423,6 +2390,10 @@ int s64_vfs_rename_disk(s64_vfs *vfs, s64_fs *fs, const char *from, const char *
     if (!s64_find_dirent_index(from_parent, from_base, &from_idx)) {
         errno = ENOENT;
         return -1;
+    }
+    if (strcmp(from, to) == 0) {
+        if (flags & 1u) { errno = EEXIST; return -1; }
+        return 0;
     }
     s64_dirent from_ent = from_parent->children[from_idx];
 
@@ -2474,6 +2445,16 @@ int s64_vfs_rename_disk(s64_vfs *vfs, s64_fs *fs, const char *from, const char *
         have_target_din = 1;
     }
 
+    /* Both parents can need new logs and fresh directory runs. A moved
+     * directory also rewrites "..". */
+    const size_t names_per_block = (S64_BLOCK_DATA_SIZE - 2u * S64_DIRENT_HDR_SIZE - 5u) /
+                                   (S64_DIRENT_HDR_SIZE + S64_NAME_MAX + 1u);
+    uint64_t extra = 2;
+    if (from_parent != to_parent) {
+        extra += 1u + to_parent->child_count / names_per_block;
+        if (child->type == S64_INODE_DIR) extra += 1u + child->child_count / names_per_block;
+    }
+    if (check_space(vfs, fs, extra) != 0) return -1;
     uint64_t from_seq = s64_dirlog_next_seq(vfs, from_parent);
     if (s64_dirlog_append_namespace_with_seq(vfs, fs, from_parent, from_seq, from_ent.ino, S64_DIROP_RENAME_FROM, from_base) != 0) {
         return -1;
@@ -2523,7 +2504,9 @@ int s64_vfs_rename_disk(s64_vfs *vfs, s64_fs *fs, const char *from, const char *
             s64_debug_verify_dir_lifecycle(vfs, fs, from_parent, from_parent->ino,
                                            "verify_after_rename_overwrite", 1, replaced_ino);
         }
-        touch_dir_times(fs, from_parent);
+        touch_ctime(fs, child->ino);
+        touch_dir(fs, from_parent,
+                  (target_found && child->type == S64_INODE_DIR) ? -1 : 0);
         s64_dir_snapshot_release(&snap_from);
         s64_dir_snapshot_release(&snap_to);
         return 0;
@@ -2580,8 +2563,10 @@ int s64_vfs_rename_disk(s64_vfs *vfs, s64_fs *fs, const char *from, const char *
             s64_debug_verify_dir_lifecycle(vfs, fs, to_parent, to_parent->ino,
                                            "verify_after_rename_overwrite", 1, replaced_ino);
         }
-        touch_dir_times(fs, from_parent);
-        touch_dir_times(fs, to_parent);
+        touch_ctime(fs, child->ino);
+        touch_dir(fs, from_parent, child->type == S64_INODE_DIR ? -1 : 0);
+        touch_dir(fs, to_parent, 0);
+        if (child->type == S64_INODE_DIR) mark_dir_dirty(vfs, child); /* rewrite its ".." */
         s64_dir_snapshot_release(&snap_from);
         s64_dir_snapshot_release(&snap_to);
         return 0;
@@ -2623,8 +2608,10 @@ int s64_vfs_rename_disk(s64_vfs *vfs, s64_fs *fs, const char *from, const char *
                                    "verify_after_rename_cross_parent", 1, 0);
     mark_dir_dirty(vfs, from_parent);
     if (maybe_flush_dir(vfs, fs, from_parent) != 0) goto rename_rollback;
-    touch_dir_times(fs, from_parent);
-    touch_dir_times(fs, to_parent);
+    touch_ctime(fs, child->ino);
+    touch_dir(fs, from_parent, child->type == S64_INODE_DIR ? -1 : 0);
+    touch_dir(fs, to_parent, child->type == S64_INODE_DIR ? 1 : 0);
+    if (child->type == S64_INODE_DIR) mark_dir_dirty(vfs, child); /* rewrite its ".." */
     s64_dir_snapshot_release(&snap_from);
     s64_dir_snapshot_release(&snap_to);
     return 0;
@@ -2678,6 +2665,10 @@ int s64_vfs_symlink_disk(s64_vfs *vfs, s64_fs *fs, const char *target, const cha
         errno = EINVAL;
         return -1;
     }
+    if (target[0] == '\0') {
+        errno = ENOENT; /* POSIX; readlink relies on targets being non-empty */
+        return -1;
+    }
     if (strlen(target) > S64_BLOCK_DATA_SIZE - 1u) {
         errno = ENAMETOOLONG;
         return -1;
@@ -2705,6 +2696,7 @@ int s64_vfs_symlink_disk(s64_vfs *vfs, s64_fs *fs, const char *target, const cha
         return -1;
     }
 
+    if (check_space(vfs, fs, 3) != 0) return -1;
     s64_inode *link = s64_inode_stage_new(vfs, S64_INODE_SYMLINK, parent);
     if (!link) return -1;
     if (s64_inode_table_add(S64_IT(vfs), link->ino, link) != 0) {
@@ -2733,6 +2725,7 @@ int s64_vfs_symlink_disk(s64_vfs *vfs, s64_fs *fs, const char *target, const cha
         s64_inode_table_unstage(vfs, link);
         return -1;
     }
+    s64_inode_stamp(&din, S64_CREATE);
     din.mode = (uint16_t)(S_IFLNK | 0777);
     din.links = 1;
     if (s64_fs_write_inode(fs, link->ino, &din) != 0) {
@@ -2778,6 +2771,7 @@ int s64_vfs_symlink_disk(s64_vfs *vfs, s64_fs *fs, const char *target, const cha
         s64_inode_table_unstage(vfs, link);
         return -1;
     }
+    touch_dir(fs, parent, 0);
     return 0;
 }
 
@@ -2795,8 +2789,16 @@ ssize_t s64_vfs_readlink_disk(s64_vfs *vfs, const char *path, char *buf, size_t 
         errno = EINVAL;
         return -1;
     }
-    size_t n = (size > 0) ? (ino->size < size ? ino->size : size - 1u) : 0u;
+    if (size == 0) return 0;
+    if (!ino->data) {
+        /* Targets are never empty; no payload means it failed to load. */
+        errno = EIO;
+        return -1;
+    }
+    /* Always NUL-terminated; a target that does not fit is cut to size-1. */
+    size_t n = ino->size < size ? ino->size : size - 1u;
     if (n > 0) memcpy(buf, ino->data, n);
+    buf[n] = '\0';
     return (ssize_t)n;
 }
 
@@ -2811,6 +2813,7 @@ int s64_vfs_chmod_disk(s64_vfs *vfs, s64_fs *fs, const char *path, uint16_t mode
     if (s64_fs_read_inode(fs, ino->ino, &din) != 0) {
         return -1;
     }
+    s64_inode_stamp(&din, S64_CHANGE);
     din.mode = (uint16_t)((din.mode & 0170000u) | (mode & 07777u));
     return s64_fs_write_inode(fs, ino->ino, &din);
 }
@@ -2827,13 +2830,15 @@ int s64_vfs_chown_disk(s64_vfs *vfs, s64_fs *fs, const char *path, uint32_t uid,
         return -1;
     }
     /* chown(2) uses all-ones uid/gid values as "leave unchanged". */
+    s64_inode_stamp(&din, S64_CHANGE);
     if (uid != UINT32_MAX) din.uid = uid;
     if (gid != UINT32_MAX) din.gid = gid;
     return s64_fs_write_inode(fs, ino->ino, &din);
 }
 
-int s64_vfs_utime_disk(s64_vfs *vfs, s64_fs *fs, const char *path,
-                       uint64_t atime_sec, uint64_t mtime_sec) {
+int s64_vfs_utimens_disk(s64_vfs *vfs, s64_fs *fs, const char *path,
+                         const struct timespec tv[2]) {
+    if (tv && tv[0].tv_nsec == UTIME_OMIT && tv[1].tv_nsec == UTIME_OMIT) return 0;
     s64_inode *ino = s64_vfs_resolve_path(vfs, path);
     if (!ino) {
         if (errno == 0) errno = ENOENT;
@@ -2844,17 +2849,85 @@ int s64_vfs_utime_disk(s64_vfs *vfs, s64_fs *fs, const char *path,
     if (s64_fs_read_inode(fs, ino->ino, &din) != 0) {
         return -1;
     }
-    din.atime_sec = atime_sec;
-    din.mtime_sec = mtime_sec;
-    din.ctime_sec = (uint64_t)time(NULL);
+    s64_inode_stamp(&din, S64_CHANGE);
+    for (int i = 0; i < 2; ++i) {
+        if (tv && tv[i].tv_nsec == UTIME_OMIT) continue;
+        uint64_t sec = din.ctime_sec;
+        uint32_t nsec = din.ctime_nsec;
+        if (tv && tv[i].tv_nsec != UTIME_NOW) {
+            if (tv[i].tv_sec < 0 || tv[i].tv_nsec < 0 || tv[i].tv_nsec >= 1000000000L) {
+                errno = EINVAL;
+                return -1;
+            }
+            sec = (uint64_t)tv[i].tv_sec;
+            nsec = (uint32_t)tv[i].tv_nsec;
+        }
+        if (i == 0) {
+            din.atime_sec = sec;
+            din.atime_nsec = nsec;
+        } else {
+            din.mtime_sec = sec;
+            din.mtime_nsec = nsec;
+        }
+    }
     return s64_fs_write_inode(fs, ino->ino, &din);
 }
 
+int s64_vfs_utime_disk(s64_vfs *vfs, s64_fs *fs, const char *path,
+                       uint64_t atime_sec, uint64_t mtime_sec) {
+    /* Preserve the unsigned seconds API even when time_t is narrower. */
+    s64_inode *ino = s64_vfs_resolve_path(vfs, path);
+    if (!ino) {
+        if (!errno) errno = ENOENT;
+        return -1;
+    }
+    s64_disk_inode din;
+    if (s64_fs_read_inode(fs, ino->ino, &din) != 0) return -1;
+    din.atime_sec = atime_sec;
+    din.mtime_sec = mtime_sec;
+    din.atime_nsec = din.mtime_nsec = 0;
+    s64_inode_stamp(&din, S64_CHANGE);
+    return s64_fs_write_inode(fs, ino->ino, &din);
+}
+
+
+/* Read a directory payload, growing the buffer only as CRC-verified blocks
+ * arrive: memory is bounded by data actually on disk, not by din->size.
+ * Returns NULL with errno ENOMEM (allocation) or the read error. */
+static uint8_t *s64_vfs_read_dir_payload(const s64_fs *fs, const s64_disk_inode *din,
+                                         size_t size) {
+    const size_t chunk = 64u * (size_t)S64_BLOCK_DATA_SIZE;
+    uint8_t *buf = NULL;
+    size_t done = 0;
+    while (done < size) {
+        size_t n = size - done < chunk ? size - done : chunk;
+        uint8_t *grown = (uint8_t *)realloc(buf, done + n);
+        if (!grown) {
+            free(buf);
+            errno = ENOMEM;
+            return NULL;
+        }
+        buf = grown;
+        if (s64_fs_inode_read_at(fs, din, (uint64_t)done, buf + done, n) != 0) {
+            int err = errno ? errno : EIO;
+            free(buf);
+            errno = (err == ENOMEM) ? EIO : err;
+            return NULL;
+        }
+        done += n;
+    }
+    if (!buf) {
+        buf = (uint8_t *)malloc(1); /* size 0: empty but valid payload */
+        if (!buf) errno = ENOMEM;
+    }
+    return buf;
+}
 
 static int s64_vfs_load_from_fs_impl(s64_vfs *vfs, s64_fs *fs, int strict) {
     if (!vfs || !fs || fs->fd < 0) {
         return -1;
     }
+    vfs->metadata_reserve = 0;
     vfs->fs_view = fs;
 
     /* Reset inode table and meta. */
@@ -2946,6 +3019,11 @@ static int s64_vfs_load_from_fs_impl(s64_vfs *vfs, s64_fs *fs, int strict) {
                 node->data = NULL;
                 node->size = 0;
             }
+        }
+        /* A symlink whose payload was not loaded (no block, oversized claim)
+         * must not keep a nonzero size: readlink would copy from NULL. */
+        if (t == S64_INODE_SYMLINK && !node->data) {
+            node->size = 0;
         }
 
         if (s64_inode_table_add(S64_IT(vfs), ino, node) != 0) {
@@ -3077,7 +3155,12 @@ static int s64_vfs_load_from_fs_impl(s64_vfs *vfs, s64_fs *fs, int strict) {
                 continue;
             }
             size_t dir_size = (size_t)din.size;
-            dirbuf = (uint8_t *)malloc(dir_size);
+            dirbuf = s64_vfs_read_dir_payload(fs, &din, dir_size);
+            if (!dirbuf && errno != ENOMEM) {
+                int err = errno ? errno : EIO;
+                if (strict) { errno = err; goto fail; }
+                continue;
+            }
             if (!dirbuf) {
                 /* Fail closed for the trusted mount path: silently treating an
                  * unreadable directory as empty risks exposing a non-empty
@@ -3086,13 +3169,6 @@ static int s64_vfs_load_from_fs_impl(s64_vfs *vfs, s64_fs *fs, int strict) {
                  * the tolerant (non-strict) form to keep inspecting/repairing
                  * a corrupted image instead of refusing to open it at all. */
                 if (strict) { errno = ENOMEM; goto fail; }
-                continue;
-            }
-            if (s64_fs_inode_read_all(fs, &din, dirbuf, dir_size) != 0) {
-                int err = errno ? errno : EIO;
-                free(dirbuf);
-                dirbuf = NULL;
-                if (strict) { errno = err; goto fail; }
                 continue;
             }
 
@@ -3133,6 +3209,13 @@ static int s64_vfs_load_from_fs_impl(s64_vfs *vfs, s64_fs *fs, int strict) {
                         goto fail;
                     }
                     s64_inode *child = inode_map[child_ino];
+                    if (child_ino == fs->sb.root_ino) {
+                        /* The root has no parent; an entry naming it is corrupt
+                         * or crafted and would make the tree a cycle. Drop it. */
+                        S64_DBG("[s64] load_from_fs: dropping dirent to root dir=%llu name=%s\n",
+                                (unsigned long long)ino, name_buf);
+                        child = NULL;
+                    }
                     if (!child) {
                         /* Stale dirent: inode not present in shadow (created after
                          * last checkpoint or zeroed by previous recovery).  The

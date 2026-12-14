@@ -1,6 +1,6 @@
 # Slim64FS — Full Specifications and Limits
 
-**Format version:** 0x00090002  
+**Format version:** 0x00090003
 **License:** MIT  
 **Author:** Albert Yang / 64-4 Systems  
 
@@ -108,14 +108,14 @@ parent such that descendants exceed 16 (see `known_limitations.md`).
 | GID | `uint32_t` | 0 … 4,294,967,295 | Standard POSIX GID |
 | Permissions | `uint16_t` | Standard POSIX mode bits | rwxrwxrwx + type bits |
 | Hard link count | `uint16_t` | 0 … 65,535 | Directories track subdirectory count |
-| Access time (atime) | `uint64_t` seconds | 0 … 2⁶⁴ − 1 | 1-second precision; year ~584 billion max |
-| Modification time (mtime) | `uint64_t` seconds | 0 … 2⁶⁴ − 1 | 1-second precision |
-| Change time (ctime) | `uint64_t` seconds | 0 … 2⁶⁴ − 1 | 1-second precision |
+| Access time (atime) | `uint64_t` seconds + `uint32_t` ns | 0 … 999,999,999 ns per second | 1 ns on V9.3 |
+| Modification time (mtime) | `uint64_t` seconds + `uint32_t` ns | 0 … 999,999,999 ns per second | 1 ns on V9.3 |
+| Change time (ctime) | `uint64_t` seconds + `uint32_t` ns | 0 … 999,999,999 ns per second | 1 ns on V9.3 |
 | Block number | `uint64_t` | 0 … total_blocks − 1 | |
 | Inode size on disk | 128 bytes | Fixed | `S64_INODE_SIZE` |
 | Inodes per block | 32 | Fixed | 4,096 / 128 |
 
-**Timestamp note:** atime, mtime, ctime are stored as seconds since the Unix epoch. Sub-second precision is not recorded. atime is not updated on read (equivalent to `noatime` mount behavior).
+V14.4 stores Unix seconds and nanoseconds on V9.3 images. V9.2 keeps whole seconds. Reads leave access time unchanged. Host clock accuracy and the range of `time_t` depend on the platform.
 
 ---
 
@@ -144,7 +144,6 @@ parent such that descendants exceed 16 (see `known_limitations.md`).
 | ACLs | Not implemented | Deferred |
 | Journaling | By design | FTL handles atomic writes; journal adds write amplification |
 | Quotas | Not implemented | Deferred |
-| Sub-second timestamps | Not recorded | 1-second precision matches camera metadata requirements |
 | atime updates on read | Not implemented | Equivalent to `noatime`; preserves flash endurance |
 | Volume resize | Not supported | Geometry fixed at format time |
 | Sparse file holes | Not supported | All regions fully allocated |
@@ -158,7 +157,7 @@ parent such that descendants exceed 16 (see `known_limitations.md`).
 |----------|-------|---------|
 | `S64_SUPER_MAGIC` | `0x534C363446533100` | Superblock magic `"SL64FS\0"` |
 | `S64_COMMIT_MAGIC` | `0x533634434D543100` | Commit block magic `"S64CMT\0"` |
-| `S64_SUPER_VERSION` | `0x00090002` | Current format version (V9.2) |
+| `S64_SUPER_VERSION` | `0x00090003` | Current format version (V9.3) |
 | `S64_BLOCK_SIZE` | `4096` | Bytes per block |
 | `S64_BLOCK_HDR_SIZE` | `8` | Block header bytes |
 | `S64_INODE_SIZE` | `128` | On-disk inode bytes |

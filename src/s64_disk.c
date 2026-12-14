@@ -153,6 +153,9 @@ void s64_inode_encode(uint8_t out[S64_INODE_SIZE], const s64_disk_inode *in) {
     s64_le64_put(out + 36, in->mtime_sec);
     s64_le64_put(out + 44, in->ctime_sec);
     memcpy(out + 52, in->reserved, sizeof(in->reserved));
+    s64_le32_put(out + 116, in->atime_nsec);
+    s64_le32_put(out + 120, in->mtime_nsec);
+    s64_le32_put(out + 124, in->ctime_nsec);
 }
 
 int s64_inode_decode(s64_disk_inode *out, const uint8_t in[S64_INODE_SIZE]) {
@@ -171,6 +174,14 @@ int s64_inode_decode(s64_disk_inode *out, const uint8_t in[S64_INODE_SIZE]) {
     out->mtime_sec = s64_le64_get(in + 36);
     out->ctime_sec = s64_le64_get(in + 44);
     memcpy(out->reserved, in + 52, sizeof(out->reserved));
+    out->atime_nsec = s64_le32_get(in + 116);
+    out->mtime_nsec = s64_le32_get(in + 120);
+    out->ctime_nsec = s64_le32_get(in + 124);
+    if (out->atime_nsec >= 1000000000u || out->mtime_nsec >= 1000000000u ||
+        out->ctime_nsec >= 1000000000u) {
+        errno = EIO;
+        return -1;
+    }
     return 0;
 }
 

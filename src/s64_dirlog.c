@@ -165,9 +165,14 @@ int s64_dirlog_append_record(s64_fs *fs,
         memset(blk, 0, sizeof(blk));
         s64_dirlog_blk_set_next(blk, 0);
         s64_dirlog_blk_set_used(blk, 0);
-        if (s64_dirlog_block_write(fs, head, blk, S64_DIRLOG_BLOCK_HDR_SIZE) != 0) return -1;
         s64_dirlog_head_set(&din, head);
-        if (s64_fs_write_inode(fs, dir_ino, &din) != 0) return -1;
+        if (s64_dirlog_block_write(fs, head, blk, S64_DIRLOG_BLOCK_HDR_SIZE) != 0 ||
+            s64_fs_write_inode(fs, dir_ino, &din) != 0) {
+            int err = errno;
+            (void)s64_fs_free_block(fs, head);
+            errno = err;
+            return -1;
+        }
         tail_block = head;
         /* blk already holds the fresh empty tail — no re-read needed. */
     } else {
@@ -200,15 +205,22 @@ int s64_dirlog_append_record(s64_fs *fs,
 
     uint16_t used = s64_dirlog_blk_used(blk);
     if ((size_t)S64_DIRLOG_BLOCK_HDR_SIZE + used + rec_len > S64_BLOCK_DATA_SIZE) {
+        /* Initialise the new block before linking it, so the chain never
+         * points at an unwritten block. */
         uint64_t next = 0;
+        uint8_t fresh[S64_BLOCK_DATA_SIZE];
+        memset(fresh, 0, sizeof(fresh));
         if (s64_fs_alloc_block(fs, &next) != 0) return -1;
         s64_dirlog_blk_set_next(blk, next);
-        if (s64_dirlog_block_write(fs, tail_block, blk, S64_DIRLOG_BLOCK_HDR_SIZE + (size_t)used) != 0) return -1;
+        if (s64_dirlog_block_write(fs, next, fresh, S64_DIRLOG_BLOCK_HDR_SIZE) != 0 ||
+            s64_dirlog_block_write(fs, tail_block, blk, S64_DIRLOG_BLOCK_HDR_SIZE + (size_t)used) != 0) {
+            int err = errno;
+            (void)s64_fs_free_block(fs, next);
+            errno = err;
+            return -1;
+        }
 
         memset(blk, 0, sizeof(blk));
-        s64_dirlog_blk_set_next(blk, 0);
-        s64_dirlog_blk_set_used(blk, 0);
-        if (s64_dirlog_block_write(fs, next, blk, S64_DIRLOG_BLOCK_HDR_SIZE) != 0) return -1;
         tail_block = next;
         used = 0;
     }

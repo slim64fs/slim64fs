@@ -4,9 +4,9 @@
 Built for photographers and videographers who cannot afford to lose a shot.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Format Version](https://img.shields.io/badge/format-V9%20%280x00090002%29-blue.svg)](docs/FORMAT.md)
+[![Format Version](https://img.shields.io/badge/format-V9.3%20%280x00090003%29-blue.svg)](docs/FORMAT.md)
 [![xfstests](https://img.shields.io/badge/xfstests-17%2F17%20MUST__PASS-brightgreen.svg)](docs/xfstests_legitimacy_report.md)
-[![Core LOC](https://img.shields.io/badge/core%20LOC-7%2C507-lightgrey.svg)](https://slim64fs.org)
+[![Core LOC](https://img.shields.io/badge/core%20LOC-7%2C382-lightgrey.svg)](https://slim64fs.org)
 
 ---
 
@@ -215,6 +215,15 @@ blkid -p /dev/sdX
 
 ---
 
+## V14.4 timestamps
+
+New V9.3 images store access, modification and status change times at
+1 ns resolution in the existing 128-byte inode. Host clock accuracy varies.
+V9.2 images stay writable at whole-second resolution. Older drivers reject
+V9.3, so update the driver and utilities together before formatting new media.
+Run `make test-timestamps` with FUSE 3 headers and pkg-config to check the
+disk encoding and driver callbacks without mounting an image.
+
 ## Format Specification
 
 The on-disk format is documented in [`docs/FORMAT.md`](docs/FORMAT.md). Key constants:
@@ -222,7 +231,7 @@ The on-disk format is documented in [`docs/FORMAT.md`](docs/FORMAT.md). Key cons
 | Constant | Value |
 |---|---|
 | `S64_SUPER_MAGIC` | `0x534C363446533100` (`"SL64FS1\0"`) |
-| `S64_SUPER_VERSION` | `0x00090002` (V9) |
+| `S64_SUPER_VERSION` | `0x00090003` (V9.3) |
 | Block size | 4,096 bytes (fixed) |
 | Inode size | 128 bytes (fixed) |
 | Max extents per file | 258 |

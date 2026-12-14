@@ -9,7 +9,7 @@
 #
 # Durability contract (Option A):
 #   Data is durable only after explicit fsync.
-#   Unmount does NOT checkpoint. Test 074 documents this explicitly.
+#   Clean unmount attempts a checkpoint. Test 074 observes this path.
 
 set -uo pipefail
 
@@ -86,7 +86,7 @@ free_inodes()  { stat -f -c '%d' "$MNT" 2>/dev/null || echo 0; }
 
 # FUSE 3 has no syncfs callback, so `sync <path>` is a no-op for slim64fs.
 # Instead we keep a persistent sentinel file and fsync it; slim64fs routes
-# fsync(fd) -> s64_fsync -> flush_all_dirty_dirs + checkpoint + truncate_dirlogs.
+# fsync(fd) -> s64_fsync -> flush_all_dirty_dirs + truncate_dirlogs + checkpoint.
 # The sentinel stays alive between tests so no namespace op contaminates the
 # measurement window.
 S64_SYNC_SENTINEL="$MNT/.s64_sync"
@@ -96,10 +96,9 @@ import os, sys
 fd = os.open(sys.argv[1], os.O_RDONLY)
 try:
     os.fsync(fd)
-except OSError:
-    pass
-os.close(fd)
-" "$S64_SYNC_SENTINEL" 2>/dev/null || true
+finally:
+    os.close(fd)
+" "${1:-$S64_SYNC_SENTINEL}" || fail "${CURRENT_TEST:-setup} fsync" "checkpoint failed"
 }
 
 # ── setup ─────────────────────────────────────────────────────────────────────
@@ -601,13 +600,7 @@ rm "$MNT/t062"
 
 CURRENT_TEST="070"
 echo "persist_me" > "$MNT/t070"
-sync "$MNT/t070" 2>/dev/null || true
-python3 -c "
-import os
-fd = os.open('$MNT/t070', os.O_RDONLY)
-os.fsync(fd)
-os.close(fd)
-"
+s64_sync "$MNT/t070"
 remount
 GOT=$(cat "$MNT/t070" 2>/dev/null || echo "MISSING")
 assert_eq "$GOT" "persist_me" "070 file persists after fsync+remount"
@@ -616,12 +609,7 @@ rm "$MNT/t070"; sync "$MNT" 2>/dev/null || true
 
 CURRENT_TEST="071"
 mkdir "$MNT/d071"
-python3 -c "
-import os
-fd = os.open('$MNT/d071', os.O_RDONLY)
-os.fsync(fd)
-os.close(fd)
-"
+s64_sync "$MNT/d071"
 remount
 if [[ -d "$MNT/d071" ]]; then
     pass "071 mkdir+fsync survives remount"
@@ -633,7 +621,7 @@ rmdir "$MNT/d071"; sync "$MNT" 2>/dev/null || true
 CURRENT_TEST="072"
 echo "gone" > "$MNT/t072"
 rm "$MNT/t072"
-sync "$MNT" 2>/dev/null || true
+s64_sync "$MNT"
 remount
 if stat "$MNT/t072" 2>/dev/null; then
     fail "072 unlink persistence" "file still exists after remount"
@@ -644,7 +632,7 @@ fi
 CURRENT_TEST="073"
 echo "renamed" > "$MNT/t073_old"
 mv "$MNT/t073_old" "$MNT/t073_new"
-sync "$MNT" 2>/dev/null || true
+s64_sync "$MNT"
 remount
 if [[ -f "$MNT/t073_new" ]] && ! [[ -f "$MNT/t073_old" ]]; then
     pass "073 rename+fsync survives remount"
@@ -655,7 +643,7 @@ rm -f "$MNT/t073_new"
 
 CURRENT_TEST="074"
 # Durability contract: NO fsync → data NOT guaranteed durable on remount.
-# slim64fs s64_destroy() explicitly does not checkpoint.
+# s64_destroy() attempts a checkpoint on clean unmount.
 # This test documents the behavior; it does not assert a specific outcome.
 echo "no_fsync" > "$MNT/t074"
 # deliberately NO fsync/sync here
@@ -899,13 +887,11 @@ if [[ "$CURRENT_TEST" == "096" ]]; then   # only run if stat -f succeeded
             fail "096 statfs f_bfree" "expected decrease: before=$BLK_FREE_0 after=$BLK_FREE_1"
         fi
 
-        # f_bavail must have decreased by the same amount as f_bfree (no reserved blocks)
-        BFREE_DELTA=$(( BLK_FREE_0 - BLK_FREE_1 ))
-        BAVAIL_DELTA=$(( BLK_AVAIL_0 - BLK_AVAIL_1 ))
-        if [[ "$BFREE_DELTA" -eq "$BAVAIL_DELTA" ]]; then
-            pass "096 f_bavail decreases same as f_bfree (no reserved-block accounting)"
+        # f_bavail excludes the current directory checkpoint reserve.
+        if (( BLK_AVAIL_1 < BLK_AVAIL_0 && BLK_AVAIL_1 < BLK_FREE_1 )); then
+            pass "096 f_bavail decreases and leaves metadata space"
         else
-            fail "096 statfs f_bavail" "bfree_delta=$BFREE_DELTA bavail_delta=$BAVAIL_DELTA (should match)"
+            fail "096 statfs f_bavail" "before=$BLK_AVAIL_0 after=$BLK_AVAIL_1 free=$BLK_FREE_1"
         fi
 
         # Create N new files to consume inodes

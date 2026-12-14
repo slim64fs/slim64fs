@@ -134,7 +134,7 @@ static int read_super_from_fd(int fd, s64_super *sb) {
     return s64_super_decode(sb, sb_disk);
 }
 
-static int load_commit_slot(int fd, uint64_t blockno, info_commit_slot *out) {
+static int load_commit_slot(int fd, uint32_t version, uint64_t blockno, info_commit_slot *out) {
     uint8_t raw[S64_BLOCK_SIZE];
     memset(out, 0, sizeof(*out));
 
@@ -150,7 +150,7 @@ static int load_commit_slot(int fd, uint64_t blockno, info_commit_slot *out) {
         out->empty = 1;
         return 0;
     }
-    if (out->c.magic != S64_COMMIT_MAGIC || out->c.version != S64_SUPER_VERSION) {
+    if (out->c.magic != S64_COMMIT_MAGIC || out->c.version != version) {
         out->header_invalid = 1;
         return 0;
     }
@@ -186,7 +186,7 @@ static int verify_scope_status(int fd, info_state *st) {
     st->total_bytes = sb.total_blocks * (uint64_t)S64_BLOCK_DATA_SIZE;
 
     if (sb.magic != S64_SUPER_MAGIC ||
-        sb.version != S64_SUPER_VERSION ||
+        !s64_version_supported(sb.version) ||
         sb.block_size != S64_BLOCK_SIZE ||
         sb.total_blocks == 0 ||
         sb.root_ino == 0 ||
@@ -219,8 +219,8 @@ static int verify_scope_status(int fd, info_state *st) {
 
         info_commit_slot slot_a;
         info_commit_slot slot_b;
-        if (load_commit_slot(fd, block_a, &slot_a) != 0 ||
-            load_commit_slot(fd, block_b, &slot_b) != 0) {
+        if (load_commit_slot(fd, sb.version, block_a, &slot_a) != 0 ||
+            load_commit_slot(fd, sb.version, block_b, &slot_b) != 0) {
             st->runtime_error = 1;
             st->health = INFO_HEALTH_ERROR;
             return -1;
@@ -248,7 +248,7 @@ static int verify_scope_status(int fd, info_state *st) {
         }
 
         if (chosen) {
-            if (chosen->c.generation != sb.generation) mark_corrupt(st);
+            /* superblock generation is advisory (V14.2); commits are authoritative */
 
             size_t bitmap_len = (size_t)sb.bitmap_blocks * S64_BLOCK_SIZE;
             size_t inode_len = (size_t)sb.inode_table_blocks * S64_BLOCK_SIZE;

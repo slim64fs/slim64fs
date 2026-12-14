@@ -160,7 +160,7 @@ int main(int argc, char **argv) {
     s64_super newsb;
     memset(&newsb, 0, sizeof(newsb));
     newsb.magic = oldsb.magic;
-    newsb.version = S64_SUPER_VERSION;
+    newsb.version = S64_VERSION_SECONDS;
     newsb.block_size = oldsb.block_size;
     newsb.total_blocks = oldsb.total_blocks;
     newsb.root_ino = oldsb.root_ino;
@@ -206,6 +206,6 @@ int main(int argc, char **argv) {
     close(fd);
 
     printf("Migrated %s -> %s (v8 0x%08x -> v9 0x%08x)\n",
-           src, dst, S64_V8_SUPER_VERSION, S64_SUPER_VERSION);
+           src, dst, S64_V8_SUPER_VERSION, S64_VERSION_SECONDS);
     return 0;
 }

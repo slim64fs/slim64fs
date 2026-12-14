@@ -46,8 +46,6 @@ typedef void (*s64_dir_iter_cb)(const s64_dirent *de, void *userdata);
 void s64_meta_init(s64_meta *m);
 void s64_meta_destroy(s64_meta *m);
 s64_inode *s64_meta_get_root(s64_meta *m);
-int s64_meta_write_file(s64_inode *inode, const void *buf, size_t len);
-ssize_t s64_meta_read_file(const s64_inode *inode, void *buf, size_t maxlen);
 int s64_meta_iter_dir(const s64_inode *dir, s64_dir_iter_cb cb, void *userdata);
 
 #endif

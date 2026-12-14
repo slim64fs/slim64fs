@@ -284,3 +284,96 @@ baseline exactly (32/56 — confirmed via `git stash` that the 24 "idempotence"
 fails are that harness's own deliberate commit-block corruption, not a
 regression). Core LOC 7,489 (cloc, 2026-07-10) — the first V14.x pass to net
 LOC-negative, driven almost entirely by P9c's dead-code removal.
+
+---
+
+# V14.2 — 2026-09 Audit Round (2026-09-23 → 2026-09-24)
+
+Five reports against `d84fcfd` — GPT-6 (recovery/rename probes, then a merge
+verifying DeepSeek), DeepSeek (two passes), Qwen3.6-35B-A3B, and Claude Opus 5.5
+(full read with FUSE `kill -9` repros) — consolidated in
+`audit/20260923_consolidated_findings.md`, where every claim was re-checked
+against the source. **18 genuine defects (G1–G18), all fixed**; the rest
+rejected with reasons (wrong mechanism, duplicate, or fabricated).
+
+| ID | Sev | Defect | Fix |
+|----|-----|--------|-----|
+| G1 | Critical | Blocks referenced by the last checkpoint freed and reused before the next → wrong data after crash, or unmountable directory | Deferred free until the next checkpoint publishes; FUSE retries ENOSPC after a checkpoint |
+| G2 | Critical | Single shadow overwritten before its commit → crash mid-checkpoint = EIO on open | Commit N+1 (primary) → diff-copy shadow → commit N+2; no format change |
+| G3 | High | Overflow extent block rewritten in place → cross-linked blocks after crash | Copy-on-write |
+| G4 | High | Dirents straddled 4088-byte blocks (violated FORMAT §8; checker flagged healthy dirs) | Last record in a block absorbs slack |
+| G5 | High | Crafted dirent to root → parent cycle → mkdir hang | Loader drops it; depth walk bounded |
+| G6/G7 | High (perf) | O(volume) allocator scan; whole-table checkpoint rewrite | First fit from cursor; changed blocks only |
+| G8 | Medium | Clean unmount left primary ≠ commit | Dirlog truncation inside the checkpoint |
+| G9/G11 | Medium | Rename: parent nlink, moved dir's `..` | Fixed |
+| G10 | Medium (perf) | txn block written twice per append, no recovery value | Removed |
+| G12–G18 | Low | 32-bit truncate, stale errno, readlink NUL, ENOSPC code, mount RSS, dead `s64_alloc`, dirlog error-path leak | Fixed |
+
+Also closed: **July O5** (torn superblock) — the checkpoint no longer rewrites
+the superblock; tools no longer treat superblock/commit generation mismatch as
+corruption.
+
+Gates on the final tree: `make test` 7/7, `make verify` 78/0/3, V8 crash matrix
+310/0, fsstress crash loop 100/100, `run_v9_ci` PASS, checkpoint crash-point
+matrix 0/10 bad. Open (docs/known_limitations.md §V14.2): real power-loss
+testing, superblock media damage (no redundant copy), pre-V14.2 and single-slot
+legacy images.
+
+---
+
+# V14.3 — 2026-10 Source Audit (2026-10-24)
+
+One report against `6168128` — DeepSeek, `audit/20261024_source_audit.md` —
+verified twice (§7 by reading, §8 with repros against an unfixed build).
+Seven of nine findings held; A3 holds only as a contract issue, and A7's
+"checked-in `build/`" claim was wrong. A9 (fsck repair surface) is
+informational and stays open.
+
+| ID | Sev | Defect | Fix |
+|----|-----|--------|-----|
+| A1 | High | Symlink with no loadable payload kept its size; `readlink` copied from NULL → daemon SIGSEGV | Loader zeroes size; `readlink` → `EIO`; `symlink("")` → `ENOENT` |
+| A2 | Medium | Hole-write/truncate copied the whole file before discovering `ENOSPC`, and kept the copy resident | Free-space check before `calloc`; payload freed after the write |
+| A3 | Low | `create` truncated an existing name without `O_TRUNC` (not reachable via the kernel) | Defers to `open` semantics |
+| A4 | Low | Directory load `malloc`'d the claimed size | Buffer grows only as CRC-verified blocks are read |
+| A5 | Low | Validator prototype hand-copied 5× | Declared in `s64_disk.h` |
+| A6 | Low | Dead in-memory write path still exported | Deleted |
+| A7 | Low | `make` defaulted to the debug profile | Release by default; `make debug` |
+| A8 | Info | `fsync` is global | Enshrined: required by checkpoint + dirlog truncation |
+
+Gates: `make test` 7/7, `make verify` 78/0/3, smoke 56/56, crash matrix
+3100/0, fsstress 100/100, `run_v14_3_regressions.sh` 5/0. Core LOC 7,268
+(cloc, −70).
+
+
+# V14.4 — Nanosecond timestamps (2026-12-13)
+
+V14.4 introduces format V9.3. Access, modification and status change times
+retain their 64-bit Unix seconds and gain three 32-bit fractions at offsets
+116, 120 and 124. Each fraction spans 0 through 999,999,999 nanoseconds.
+The 128-byte inode still holds three inline extents and an overflow pointer.
+Timestamp storage requires no additional blocks.
+
+The driver samples the real-time clock for automatic changes and exposes
+fractions through both path and handle attributes. Explicit updates honor
+`UTIME_NOW` and `UTIME_OMIT`. Reads leave access time unchanged. Clock
+accuracy depends on the host. Status change time is distinct from birth time.
+
+New filesystems use `0x00090003`. Existing `0x00090002` images keep whole
+seconds on read, write and checkpoint. There is no automatic conversion.
+Previous drivers reject the new format. Update readers before using V9.3 media.
+
+## Verification
+
+Run `make test-timestamps` with FUSE 3 headers. The test covers the final
+inline extent, overflow pointer, fractional limits, automatic and explicit
+times, noatime, truncate, partial writes and a checkpoint followed by reopen.
+It checks timestamps one nanosecond apart on a directory and symlink.
+The callback dispatcher omits the unmount checkpoint to isolate file sync.
+The same test binary accepts a disposable blank V9.2 image produced by the
+old formatter. It creates test files, so never point it at live media.
+
+Both versions passed the callback test. The prior checker and this version
+both accepted the updated V9.2 image. The earlier checker refused V9.3.
+The non-mount Memcheck suite, Helgrind callback checks, capacity checkpoints
+and Phase 7 smoke test passed. No kernel mount or physical power-loss trial
+was available for this review.

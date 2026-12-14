@@ -140,9 +140,9 @@ uint32_t s64_crc32c_hw(uint32_t crc, const void *data, size_t len) {
     return s64_crc32c_sw(crc, data, len);
 }
 
-/* Cached dispatch decision (-1 = unknown, 0 = software, 1 = hardware). The
- * race on first use is benign — every writer computes the same value. */
-static int s64_crc32c_use_hw = -1;
+/* Cached dispatch decision (-1 = unknown, 0 = software, 1 = hardware).
+ * Concurrent first calls can publish the same decision independently. */
+static _Atomic int s64_crc32c_use_hw = -1;
 
 static int s64_crc32c_dispatch_hw(void) {
     int d = s64_crc32c_use_hw;

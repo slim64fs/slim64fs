@@ -172,6 +172,11 @@ int main(void) {
     if (run_capture(bin, img, "--repair", &rc, out2, sizeof(out2)) != 0) {
         return failf("repair parity execution failed");
     }
+    /* The orphan prevents loading the writable VFS. Check the child status
+     * too, since a leak checker can override it after the report is printed. */
+    if (rc != 4 || !strstr(out2, "failed to open writable filesystem context")) {
+        return failf("expected writable context failure, got %d\n%s", rc, out2);
+    }
 
     size_t b1 = 0, o1 = 0, d1 = 0, t1 = 0;
     size_t b2 = 0, o2 = 0, d2 = 0, t2 = 0;

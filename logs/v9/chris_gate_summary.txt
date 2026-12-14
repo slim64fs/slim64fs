@@ -349,3 +349,42 @@ bench_exit:        0
 fsck_post_bench:   1
 verdict:           PASS
 
+--- Chris Gate Run ---
+profile:           dev
+timestamp:         20260923-235527
+git_commit:        72383a3
+kernel:            7.0.0-34-generic
+mount_opts:        slim64fs-fuse FUSE loopback; image_fs=tmpfs
+command:           slim64fs-bench --chris /tmp/slim64fs-chris-mnt
+log_dir:           logs/v9/chris_dev_20260923-235527
+wall_clock_s:      23
+bench_exit:        0
+fsck_post_bench:   0
+verdict:           PASS
+
+--- Chris Gate Run ---
+profile:           dev
+timestamp:         20260924-105306
+git_commit:        fd07df6
+kernel:            7.0.0-34-generic
+mount_opts:        slim64fs-fuse FUSE loopback; image_fs=tmpfs
+command:           slim64fs-bench --chris /tmp/slim64fs-chris-mnt
+log_dir:           logs/v9/chris_dev_20260924-105306
+wall_clock_s:      23
+bench_exit:        0
+fsck_post_bench:   0
+verdict:           PASS
+
+--- Chris Gate Run ---
+profile:           dev
+timestamp:         20261024-144514
+git_commit:        a6aeb84
+kernel:            7.0.0-38-generic
+mount_opts:        slim64fs-fuse FUSE loopback; image_fs=tmpfs
+command:           slim64fs-bench --chris /tmp/slim64fs-chris-mnt
+log_dir:           logs/v9/chris_dev_20261024-144514
+wall_clock_s:      26
+bench_exit:        0
+fsck_post_bench:   0
+verdict:           PASS
+

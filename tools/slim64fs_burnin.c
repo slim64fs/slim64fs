@@ -286,7 +286,7 @@ static int trigger_checkpoint(const char *mnt) {
     if (fd < 0) return -1;
     ssize_t n = write(fd, "C", 1);
     int rc = (n == 1) ? fsync(fd) : -1;
-    close(fd);
+    if (close(fd) != 0) return -1;
     return rc;
 }
 
@@ -298,7 +298,7 @@ static int write_baseline(const char *mnt) {
     if (fd < 0) return -1;
     ssize_t n = write(fd, BASELINE_DATA, BASELINE_LEN);
     int rc = (n == (ssize_t)BASELINE_LEN) ? fsync(fd) : -1;
-    close(fd);
+    if (close(fd) != 0) return -1;
     return rc;
 }
 
@@ -332,7 +332,7 @@ static void worker_run(const char *mnt, workload_t wl, barrier_t bar, int sig_fd
     memset(small, 'X', sizeof(small));
 
     char *large = malloc((size_t)LARGE_SZ);
-    if (!large) { worker_signal(sig_fd); _exit(1); }
+    if (!large) _exit(1);
     memset(large, 'L', (size_t)LARGE_SZ);
 
     int do_sync = (bar == BAR_POST_FSYNC);
@@ -342,100 +342,109 @@ static void worker_run(const char *mnt, workload_t wl, barrier_t bar, int sig_fd
     switch (wl) {
     case WL_WRITE:
         fd = open(workfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
-        n = write(fd, small, sizeof(small)); (void)n;
-        if (do_sync) fsync(fd);
-        close(fd);
+        if (fd < 0) _exit(1);
+        n = write(fd, small, sizeof(small));
+        if (n != (ssize_t)sizeof(small)) _exit(1);
+        if (do_sync && fsync(fd) != 0) _exit(1);
+        if (close(fd) != 0) _exit(1);
         break;
 
     case WL_WRITE_LARGE:
         fd = open(workfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
+        if (fd < 0) _exit(1);
         if (bar == BAR_MID_WRITE) {
             /* write first half, signal kill, exit — second half never sent */
-            n = write(fd, large, LARGE_SZ / 2U); (void)n;
-            close(fd);
+            n = write(fd, large, LARGE_SZ / 2U);
+            if (n != (ssize_t)(LARGE_SZ / 2U)) _exit(1);
+            if (close(fd) != 0) _exit(1);
             free(large);
             worker_signal(sig_fd);
             _exit(0);
         }
-        n = write(fd, large, (size_t)LARGE_SZ); (void)n;
-        if (do_sync) fsync(fd);
-        close(fd);
+        n = write(fd, large, (size_t)LARGE_SZ);
+        if (n != (ssize_t)LARGE_SZ) _exit(1);
+        if (do_sync && fsync(fd) != 0) _exit(1);
+        if (close(fd) != 0) _exit(1);
         break;
 
     case WL_MKDIR:
-        mkdir(workdir, 0755);
-        if (do_sync) trigger_checkpoint(mnt);
+        if (mkdir(workdir, 0755) != 0) _exit(1);
+        if (do_sync && trigger_checkpoint(mnt) != 0) _exit(1);
         break;
 
     case WL_RENAME:
         fd = open(rename_src, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
-        n = write(fd, small, sizeof(small)); (void)n;
-        close(fd);
-        rename(rename_src, rename_dst);
-        if (do_sync) trigger_checkpoint(mnt);
+        if (fd < 0) _exit(1);
+        n = write(fd, small, sizeof(small));
+        if (n != (ssize_t)sizeof(small)) _exit(1);
+        if (close(fd) != 0) _exit(1);
+        if (rename(rename_src, rename_dst) != 0) _exit(1);
+        if (do_sync && trigger_checkpoint(mnt) != 0) _exit(1);
         break;
 
     case WL_RENAME_CROSS:
-        mkdir(crossdir, 0755);
+        if (mkdir(crossdir, 0755) != 0) _exit(1);
         fd = open(workfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
-        n = write(fd, small, sizeof(small)); (void)n;
-        close(fd);
-        rename(workfile, cross_dst);
-        if (do_sync) trigger_checkpoint(mnt);
+        if (fd < 0) _exit(1);
+        n = write(fd, small, sizeof(small));
+        if (n != (ssize_t)sizeof(small)) _exit(1);
+        if (close(fd) != 0) _exit(1);
+        if (rename(workfile, cross_dst) != 0) _exit(1);
+        if (do_sync && trigger_checkpoint(mnt) != 0) _exit(1);
         break;
 
     case WL_UNLINK:
         fd = open(workfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
-        n = write(fd, small, sizeof(small)); (void)n;
-        if (do_sync) fsync(fd);
-        close(fd);
-        unlink(workfile);
-        if (do_sync) trigger_checkpoint(mnt);
+        if (fd < 0) _exit(1);
+        n = write(fd, small, sizeof(small));
+        if (n != (ssize_t)sizeof(small)) _exit(1);
+        if (do_sync && fsync(fd) != 0) _exit(1);
+        if (close(fd) != 0) _exit(1);
+        if (unlink(workfile) != 0) _exit(1);
+        if (do_sync && trigger_checkpoint(mnt) != 0) _exit(1);
         break;
 
     case WL_RMDIR:
-        mkdir(workdir, 0755);
-        rmdir(workdir);
-        if (do_sync) trigger_checkpoint(mnt);
+        if (mkdir(workdir, 0755) != 0) _exit(1);
+        if (rmdir(workdir) != 0) _exit(1);
+        if (do_sync && trigger_checkpoint(mnt) != 0) _exit(1);
         break;
 
     case WL_TRUNC_SHRINK:
         fd = open(workfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
-        n = write(fd, large, (size_t)LARGE_SZ); (void)n;
-        close(fd);
-        { int tr = truncate(workfile, (off_t)BLOCK_SZ); (void)tr; }
+        if (fd < 0) _exit(1);
+        n = write(fd, large, (size_t)LARGE_SZ);
+        if (n != (ssize_t)LARGE_SZ) _exit(1);
+        if (close(fd) != 0) _exit(1);
+        if (truncate(workfile, (off_t)BLOCK_SZ) != 0) _exit(1);
         if (do_sync) {
             fd = open(workfile, O_WRONLY);
-            if (fd >= 0) { fsync(fd); close(fd); }
+            if (fd < 0 || fsync(fd) != 0 || close(fd) != 0) _exit(1);
         }
         break;
 
     case WL_TRUNC_GROW:
         fd = open(workfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
-        n = write(fd, small, sizeof(small)); (void)n;
-        close(fd);
-        { int tr = truncate(workfile, (off_t)LARGE_SZ); (void)tr; }
+        if (fd < 0) _exit(1);
+        n = write(fd, small, sizeof(small));
+        if (n != (ssize_t)sizeof(small)) _exit(1);
+        if (close(fd) != 0) _exit(1);
+        if (truncate(workfile, (off_t)LARGE_SZ) != 0) _exit(1);
         if (do_sync) {
             fd = open(workfile, O_WRONLY);
-            if (fd >= 0) { fsync(fd); close(fd); }
+            if (fd < 0 || fsync(fd) != 0 || close(fd) != 0) _exit(1);
         }
         break;
 
     case WL_MIXED:
         fd = open(workfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) break;
-        n = write(fd, small, sizeof(small)); (void)n;
-        close(fd);
-        mkdir(workdir, 0755);
-        rename(workfile, rename_dst);
-        if (do_sync) trigger_checkpoint(mnt);
+        if (fd < 0) _exit(1);
+        n = write(fd, small, sizeof(small));
+        if (n != (ssize_t)sizeof(small)) _exit(1);
+        if (close(fd) != 0) _exit(1);
+        if (mkdir(workdir, 0755) != 0) _exit(1);
+        if (rename(workfile, rename_dst) != 0) _exit(1);
+        if (do_sync && trigger_checkpoint(mnt) != 0) _exit(1);
         break;
     }
 
@@ -643,7 +652,15 @@ static int run_iteration(const burnin_cfg *cfg, int iter) {
     close(pipe_wr); pipe_wr = -1;
 
     /* wait for worker to reach barrier */
-    { char b; ssize_t nr = read(pipe_rd, &b, 1); (void)nr; }
+    char barrier_byte;
+    ssize_t nr;
+    do { nr = read(pipe_rd, &barrier_byte, 1); } while (nr < 0 && errno == EINTR);
+    if (nr != 1 || barrier_byte != 'B') {
+        fail_type = "workload";
+        snprintf(reason, sizeof(reason), "worker did not reach barrier");
+        result = -1;
+        goto done;
+    }
     close(pipe_rd); pipe_rd = -1;
 
     /* SIGKILL the FUSE process at the barrier (lazy-unmount wakes it first) */

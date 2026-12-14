@@ -157,17 +157,16 @@
 
 | | Slim64FS | FAT32 | exFAT | ext2 |
 |-|----------|-------|-------|------|
-| Timestamp precision | 1 second | 2 seconds (mtime); 1 day (ctime/atime on some impls) | 10 milliseconds | 1 second |
+| Modification time resolution | 1 ns (V9.3) | 2 s | 10 ms | 1 s |
 | atime on read | No (noatime always) | Varies | Varies | Optional |
 | Max timestamp | Year ~584 billion | Year 2107 | Year 2107 | Year 2038 (32-bit) / Year 2446 (ext4) |
-| Winner / Worst (precision) | — | ❌ | ✅ | — |
+| Winner / Worst (precision) | ✅ | ❌ | — | — |
 | Winner / Worst (max date) | ✅ | — | — | ❌ (ext2 32-bit) |
 
 **Notes:**
-- FAT32 stores mtime at 2-second granularity (a legacy from MS-DOS). Sub-second timestamps are inaccessible.
-- exFAT improves to 10ms precision — useful for burst photography workflows where multiple files share the same second.
-- Slim64FS and ext2 provide 1-second precision.
-- FAT32 and exFAT both have a year-2107 hard wall (32-bit timestamp fields). Slim64FS uses uint64_t seconds — effectively unlimited.
+- V14.4 stores nanosecond fractions on new V9.3 images. V9.2 images retain whole seconds. The host clock determines actual accuracy. Two files can still receive the same timestamp.
+- [Microsoft’s exFAT specification](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification) defines 10 ms increments for creation and modification time. The table compares modification time across all four formats.
+- Slim64FS records inode status change time in `ctime`. It has no separate creation time field.
 
 ---
 
@@ -219,14 +218,15 @@
 | Max file size | — | ❌ | ✅ | — |
 | Crash safety | ✅ | ❌ | ❌ | — |
 | Integrity (checksums) | ✅ | ❌ | — | — |
+| Dual-slot atomic commit | ✅ | ❌ | ❌ | ❌ |
 | Hard links | ❌ | ❌ | ❌ | ✅ |
 | Symbolic links | ✅ | ❌ | ❌ | ✅ |
 | POSIX permissions | ✅ | ❌ | ❌ | ✅ |
-| Timestamp precision | — | ❌ | ✅ | — |
+| Modification time resolution | ✅ | ❌ | — | — |
 | Timestamp range | ✅ | — | — | ❌ |
 | License freedom | ✅ | — | ❌ | ✅ |
 | Camera / flash fit | ✅ | — | — | ❌ |
-| **✅ Wins** | **7** | **0** | **3** | **4** |
-| **❌ Worst** | **1** | **8** | **3** | **2** |
+| **✅ Wins** | **9** | **0** | **2** | **4** |
+| **❌ Worst** | **1** | **9** | **6** | **3** |
 
-**Reading the scorecard:** Slim64FS wins on the properties that matter most for camera-class removable flash — crash safety, integrity, license freedom, and (since V14.1) full, kernel-enforced POSIX permissions. Its single ❌ (hard links) is irrelevant to the target use case. FAT32's 8 ❌ marks reflect its age; it persists purely through universal hardware support. exFAT wins on raw capacity but lacks integrity and crash safety. ext2 shares the permissions win (adding ACLs) but was designed for spinning disk, not flash.
+**Reading the scorecard:** Slim64FS wins on the properties that matter most for camera-class removable flash — crash safety, integrity, license freedom, and (since V14.1) full, kernel-enforced POSIX permissions. Its single ❌ (hard links) is irrelevant to the target use case. FAT32's 9 ❌ marks reflect its age; it persists purely through universal hardware support. exFAT wins on raw capacity but lacks integrity and crash safety. ext2 shares the permissions win (adding ACLs) but was designed for spinning disk, not flash.

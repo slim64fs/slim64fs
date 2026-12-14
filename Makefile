@@ -28,13 +28,14 @@ endif
 COMMON_DEBUG := $(COMMON_BASE) -g -O0
 COMMON_RELEASE := $(COMMON_BASE) -O2 -DNDEBUG
 COMMON_AGGRESSIVE := $(COMMON_BASE) -O3
-COMMON ?= $(COMMON_DEBUG)
+# Release by default, matching tools/build_phase9.sh: the shipped binary must
+# not carry assertions or the O(n^2) debug verifiers. `make debug` for -O0 -g.
+COMMON ?= $(COMMON_RELEASE)
 
 INCLUDES := -I$(SRC)
 
 CORE := \
 	$(SRC)/s64_crc32c.c \
-	$(SRC)/s64_alloc.c \
 	$(SRC)/s64_meta.c \
 	$(SRC)/s64_disk.c \
 	$(SRC)/s64_extent_map.c \
@@ -70,7 +71,7 @@ TEST_BINS := \
 	$(OUT)/slim64fs_debug_test \
 	$(OUT)/slim64fs_bench_test
 
-.PHONY: all tools tests verify xfstests clean distclean check test release valgrind clang clang-check lint clang-tidy shim-check list help \
+.PHONY: all tools tests verify xfstests clean distclean check test release debug valgrind clang clang-check lint clang-tidy shim-check list help \
 	test-unit test-crc test-mem test-verify test-xfstests test-static-quick test-static-full \
 	test-compile-gcc-strict test-compile-clang-strict test-opt-debug test-opt-release test-opt-aggressive \
 	test-jay-smoke test-jay-full test-chris-dev test-chris-full test-gates-smoke test-gates-full \
@@ -166,15 +167,15 @@ test_crc32c: $(OUT)/test_crc32c
 # when unset. Point them at $(OUT) so `make test` is self-contained and does not
 # depend on a prior build_phase9.sh run or on whatever is left in /tmp.
 TEST_BIN_ENV := \
-	SLIM64_MKFS_BIN=$(ROOT)/$(OUT)/slim64fs-mkfs \
-	SLIM64_MKFS_COMPAT_BIN=$(ROOT)/$(OUT)/mkfs.slim64fs \
-	SLIM64_CHECK_BIN=$(ROOT)/$(OUT)/slim64fs-check \
-	SLIM64_FSCK_BIN=$(ROOT)/$(OUT)/slim64fs-fsck \
-	SLIM64_INFO_BIN=$(ROOT)/$(OUT)/slim64fs-info \
-	SLIM64_DUMP_BIN=$(ROOT)/$(OUT)/slim64fs-dump \
-	SLIM64_DEBUG_BIN=$(ROOT)/$(OUT)/slim64fs-debug \
-	SLIM64_SALVAGE_BIN=$(ROOT)/$(OUT)/slim64fs-salvage \
-	SLIM64_BENCH_BIN=$(ROOT)/$(OUT)/slim64fs-bench
+	SLIM64_MKFS_BIN=$(abspath $(OUT))/slim64fs-mkfs \
+	SLIM64_MKFS_COMPAT_BIN=$(abspath $(OUT))/mkfs.slim64fs \
+	SLIM64_CHECK_BIN=$(abspath $(OUT))/slim64fs-check \
+	SLIM64_FSCK_BIN=$(abspath $(OUT))/slim64fs-fsck \
+	SLIM64_INFO_BIN=$(abspath $(OUT))/slim64fs-info \
+	SLIM64_DUMP_BIN=$(abspath $(OUT))/slim64fs-dump \
+	SLIM64_DEBUG_BIN=$(abspath $(OUT))/slim64fs-debug \
+	SLIM64_SALVAGE_BIN=$(abspath $(OUT))/slim64fs-salvage \
+	SLIM64_BENCH_BIN=$(abspath $(OUT))/slim64fs-bench
 
 test check: tests
 	$(call banner,running unit tests)
@@ -210,8 +211,8 @@ verify: tools test
 		exit 2; \
 	fi; \
 	echo "verify: running baby_xfstests (mount=$$MNT image=$$IMG)"; \
-	SLIM64_FUSE="$(ROOT)/$(OUT)/slim64fs-fuse" \
-	SLIM64_MKFS="$(ROOT)/$(OUT)/slim64fs-mkfs" \
+	SLIM64_FUSE="$(abspath $(OUT))/slim64fs-fuse" \
+	SLIM64_MKFS="$(abspath $(OUT))/slim64fs-mkfs" \
 	"$(TOOLS)/baby_xfstests.sh" "$$MNT" "$$IMG"
 
 xfstests: tools
@@ -230,7 +231,8 @@ xfstests: tools
 		SLIM64_BUILD_DIR="$(abspath $(OUT))" \
 		"$(TOOLS)/run_xfstests_v11.sh"
 
-valgrind: tests
+# Keep Memcheck output separate from the report parsed by the fsck test.
+valgrind: tests $(TOOLS_BINS)
 	$(call banner,running valgrind suite)
 	@command -v valgrind >/dev/null 2>&1 || { echo "ERROR: valgrind not found"; exit 2; }
 	@set -e; \
@@ -240,8 +242,10 @@ valgrind: tests
 			echo "SKIP: $$name requires FUSE mount"; \
 			continue; \
 		fi; \
-		if valgrind --leak-check=full --show-leak-kinds=all --track-origins=yes --error-exitcode=99 \
-			$$t >$(OUT)/$$name.valgrind.log 2>&1; then \
+		trace=no; \
+		if [ "$$name" = "slim64fs_fsck_test" ]; then trace=yes; fi; \
+		if env $(TEST_BIN_ENV) valgrind --trace-children=$$trace --log-fd=3 --leak-check=full --show-leak-kinds=all --track-origins=yes --error-exitcode=99 \
+			$$t >$(OUT)/$$name.valgrind.log 2>&1 3>&1; then \
 			echo "PASS: $$name (valgrind)"; \
 		else \
 			rc=$$?; \
@@ -250,6 +254,37 @@ valgrind: tests
 			exit $$rc; \
 		fi; \
 	done
+
+# Run actual FUSE callbacks with a stub dispatcher and a disposable image.
+.PHONY: test-fuse-ops
+FUSE_CFLAGS ?= $(shell pkg-config --cflags fuse3)
+test-fuse-ops: $(OUT)/slim64fs-mkfs
+	$(CC) $(COMMON_DEBUG) $(INCLUDES) $(FUSE_CFLAGS) -pthread $(CORE) $(TESTS)/s64_fuse_ops_test.c -o $(OUT)/s64_fuse_ops_test
+	@set -e; dir=$$(mktemp -d); trap 'rm -f "$$dir/image"; rmdir "$$dir"' EXIT; \
+		$(OUT)/slim64fs-mkfs --size 16M "$$dir/image"; \
+		env -u S64_DEBUG_OPS valgrind --tool=helgrind --error-exitcode=99 $(OUT)/s64_fuse_ops_test "$$dir/image"; \
+		S64_DEBUG_OPS=1 valgrind --tool=helgrind --error-exitcode=99 $(OUT)/s64_fuse_ops_test "$$dir/image"; \
+		S64_DEBUG_OPS=1 $(OUT)/s64_fuse_ops_test "$$dir/image" 2>/dev/full
+
+# Reopen without destroy so an implicit checkpoint cannot hide a failed sync.
+.PHONY: test-checkpoint
+test-checkpoint: $(OUT)/slim64fs-mkfs $(OUT)/slim64fs-check
+	$(CC) $(COMMON_DEBUG) $(INCLUDES) $(FUSE_CFLAGS) -pthread $(CORE) $(TESTS)/s64_checkpoint_test.c -o $(OUT)/s64_checkpoint_test
+	@set -e; dir=$$(mktemp -d); trap 'rm -f "$$dir/image"; rmdir "$$dir"' EXIT; \
+		for size in 16M 64M; do \
+			$(OUT)/slim64fs-mkfs --size $$size "$$dir/image"; \
+			$(OUT)/s64_checkpoint_test "$$dir/image"; \
+			$(OUT)/slim64fs-check --verify "$$dir/image"; \
+			rm -f "$$dir/image"; \
+		done
+
+.PHONY: test-timestamps
+test-timestamps: $(OUT)/slim64fs-mkfs $(OUT)/slim64fs-check
+	$(CC) $(COMMON_DEBUG) $(INCLUDES) $(FUSE_CFLAGS) -pthread $(CORE) $(TESTS)/s64_timestamp_test.c -o $(OUT)/s64_timestamp_test
+	@set -e; dir=$$(mktemp -d); trap 'rm -f "$$dir/image"; rmdir "$$dir"' EXIT; \
+		$(OUT)/slim64fs-mkfs --size 16M "$$dir/image"; \
+		$(OUT)/s64_timestamp_test "$$dir/image"; \
+		$(OUT)/slim64fs-check --verify "$$dir/image"
 
 clang-check:
 	$(call banner,clang strict rebuild)
@@ -348,13 +383,16 @@ shim-check: | $(OUT)
 release:
 	@$(MAKE) clean all tests COMMON="$(COMMON_RELEASE)"
 
+debug:
+	@$(MAKE) clean all tests COMMON="$(COMMON_DEBUG)"
+
 clean:
 	rm -rf $(OUT)
 
 distclean: clean
 
 list:
-	@echo "all tools tests verify xfstests clean distclean check test release valgrind clang clang-check lint clang-tidy shim-check list help"
+	@echo "all tools tests verify xfstests clean distclean check test release debug valgrind clang clang-check lint clang-tidy shim-check list help"
 	@echo "test-unit test-crc test-mem test-verify test-xfstests test-static-quick test-static-full"
 	@echo "test-compile-gcc-strict test-compile-clang-strict test-opt-debug test-opt-release test-opt-aggressive"
 	@echo "test-jay-smoke test-jay-full test-chris-dev test-chris-full test-gates-smoke test-gates-full"
@@ -364,16 +402,18 @@ list:
 
 help:
 	@echo "Usage: make <target> [CC=gcc|clang] [WERROR=1]"
-	@echo "Defaults: CC=$(CC), OUT=$(OUT), debug flags (-g -O0)."
+	@echo "Defaults: CC=$(CC), OUT=$(OUT), release flags (-O2 -DNDEBUG)."
 	@echo "Build:"; \
 	echo "  all/tools              Build production binaries into $(OUT)/"; \
 	echo "  tests                  Build test binaries into $(OUT)/"; \
-	echo "  release                Rebuild with -O2 -DNDEBUG"; \
+	echo "  release                Rebuild with -O2 -DNDEBUG (the default)"; \
+	echo "  debug                  Rebuild with -g -O0 (assertions + debug verifiers)"; \
 	echo ""; \
 	echo "Runtime Tests:"; \
 	echo "  test/check             Run tests with PASS/FAIL per binary"; \
 	echo "  test-unit              Alias of test/check"; \
 	echo "  test_crc32c/test-crc   Build and run CRC32C known-vector/unit checks"; \
+	echo "  test-timestamps        Verify nanosecond inode and FUSE round trips"; \
 	echo "  valgrind/test-mem      Run tests under valgrind (bench test skipped)"; \
 	echo "  verify/test-verify     Tools + tests + baby_xfstests"; \
 	echo "                         Optional env: VERIFY_MNT=/tmp/mnt VERIFY_IMG=/tmp/img"; \
