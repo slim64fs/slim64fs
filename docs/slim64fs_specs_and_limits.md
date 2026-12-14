@@ -1,6 +1,7 @@
 # Slim64FS — Full Specifications and Limits
 
-**Format version:** 0x00090003
+**Current format** V9.3 (`0x00090003`) · V14.4 also reads and writes V9.2 (`0x00090002`).
+
 **License:** MIT  
 **Author:** Albert Yang / 64-4 Systems  
 
@@ -11,11 +12,11 @@
 | Parameter | Value | Notes |
 |-----------|-------|-------|
 | Block size | 4,096 bytes | Fixed; no alternative sizes |
-| Block header | 8 bytes | Magic + CRC32C per block |
+| Block header | 8 bytes | Data block header, including CRC32C |
 | Block usable data | 4,088 bytes | 4,096 − 8 |
 | Superblock location | Block 0 | Always |
 | Bitmap location | Block 1 | Primary allocation bitmap |
-| Inode table location | Block 2 | Starts at block 2 |
+| Inode table location | After the bitmap | Block 2 for a single-block bitmap |
 | Commit block A | Block N | Dual-slot commit |
 | Commit block B | Block N+1 | Shadow commit slot |
 | Transaction block | Block N+2 | W7 recovery anchor |
@@ -31,13 +32,13 @@
 |-----------|-------|-------|
 | Maximum volume size | 8 EiB (2⁶³ − 1 bytes) | Bounded by `off_t` on 64-bit Linux |
 | Maximum block count | 2,251,799,813,685,247 (≈ 2.25 × 10¹⁵) | `total_blocks` field: `uint64_t` |
-| Minimum volume size | ~288 KiB | Enough for all metadata + 1 data block |
+| Minimum volume size | 1,052 KiB | Minimum layout of 262 metadata blocks and one data block. Use at least 2 MiB with `mkfs --size` |
 | Inode density | 1 inode per 64 KiB of volume | Set at format time; not tunable |
 | Maximum inode count | 140,737,488,355,327 (≈ 140 trillion) | For maximum 8 EiB volume |
 | Minimum inode count | 4,096 | Enforced floor regardless of volume size |
 | Volume geometry | Fixed at `mkfs` time | Cannot be resized after format |
 
-**Inode density formula:** `inode_count = volume_bytes / 65,536`
+**Inode density formula:** `inode_count = max(4096, floor(total_blocks / 16))`
 
 ---
 
@@ -46,7 +47,7 @@
 | Parameter | Value | Notes |
 |-----------|-------|-------|
 | Maximum file size (format field) | 18,446,744,073,709,551,615 bytes (16 EiB) | `inode.size`: `uint64_t` |
-| Maximum file size (contiguous) | Volume size − metadata | 1 extent covering all data blocks |
+| Maximum file size (contiguous) | 4,088 bytes per available block | Theoretical payload in one contiguous run |
 | Maximum file size (258 single-block extents) | 1,054,704 bytes (~1 MiB) | Pathological fragmentation worst case |
 | Maximum extents per file | 258 | 3 inline + 255 overflow |
 | Block allocation unit | 4,096 bytes | One block at a time or as contiguous runs |
@@ -55,7 +56,7 @@
 | Hard links to regular files | Not supported | Returns `EOPNOTSUPP` |
 | Symbolic links | Supported | Target stored as file data |
 
-**Extent model:** Slim64FS tracks contiguous block runs (extents). A file written sequentially uses 1 extent regardless of size. Fragmentation accumulates extents; at 258 extents the file cannot be extended further. Camera and video workloads (large sequential writes to fresh media) almost never exceed single-digit extents.
+**Extent model:** Slim64FS tracks contiguous block runs (extents). A file written sequentially uses 1 extent regardless of size. Fragmentation accumulates extents; at 258 extents the file cannot add another run. Camera and video workloads (large sequential writes to fresh media) almost never exceed single-digit extents.
 
 ---
 
@@ -123,12 +124,12 @@ V14.4 stores Unix seconds and nanoseconds on V9.3 images. V9.2 keeps whole secon
 
 | Property | Value |
 |----------|-------|
-| Checksum algorithm | CRC32C (hardware-accelerated on modern CPUs and ARM) |
-| Checksum coverage | Bitmap, inode table, shadow bitmap, shadow inode table, commit block, superblock |
-| Checksum granularity | Entire structure (not per-block streaming) |
+| Checksum algorithm | CRC32C (x86 SSE4.2 when available, software fallback) |
+| Checksum coverage | Data blocks, bitmap, inode table, shadow copies, commits and superblock |
+| Checksum granularity | Per data block and per metadata structure |
 | Dual-slot commit | Yes — commit blocks A and B; generation counter selects winner |
 | Shadow structures | Yes — shadow bitmap + shadow inode table, CRC-verified on mount |
-| Journal | None — anticipatory sequencing provides equivalent safety at zero overhead |
+| Journal | No data journal. Checkpoints use shadow metadata and two commit slots. |
 | Recovery | Mount reads both commit slots, selects highest valid generation; shadow structures verify clean checkpoint |
 
 ---
@@ -142,7 +143,7 @@ V14.4 stores Unix seconds and nanoseconds on V9.3 images. V9.2 keeps whole secon
 | Encryption | Not implemented | Out of scope; CRC is integrity, not confidentiality |
 | Extended attributes (xattr) | Not implemented | Deferred |
 | ACLs | Not implemented | Deferred |
-| Journaling | By design | FTL handles atomic writes; journal adds write amplification |
+| Journaling | By design | Avoids a second copy of file data |
 | Quotas | Not implemented | Deferred |
 | atime updates on read | Not implemented | Equivalent to `noatime`; preserves flash endurance |
 | Volume resize | Not supported | Geometry fixed at format time |
@@ -155,8 +156,8 @@ V14.4 stores Unix seconds and nanoseconds on V9.3 images. V9.2 keeps whole secon
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
-| `S64_SUPER_MAGIC` | `0x534C363446533100` | Superblock magic `"SL64FS\0"` |
-| `S64_COMMIT_MAGIC` | `0x533634434D543100` | Commit block magic `"S64CMT\0"` |
+| `S64_SUPER_MAGIC` | `0x534C363446533100` | Superblock magic `"SL64FS1\0"` |
+| `S64_COMMIT_MAGIC` | `0x533634434D543100` | Commit block magic `"S64CMT1\0"` |
 | `S64_SUPER_VERSION` | `0x00090003` | Current format version (V9.3) |
 | `S64_BLOCK_SIZE` | `4096` | Bytes per block |
 | `S64_BLOCK_HDR_SIZE` | `8` | Block header bytes |

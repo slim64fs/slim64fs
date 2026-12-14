@@ -5,6 +5,67 @@ aliases: [Crash Matrix, V8.2 Crash Matrix]
 
 # Slim64FS Crash Matrix Results
 
+## V14.3 — 24 October 2026
+
+The process-crash run covered 31 operation and timing combinations with
+100 trials each. All 3,100 passed, including 1,000 clean passes, 2,000
+recoverable dirty-primary warnings and 100 recoverable mid-write warnings.
+There were zero failures. This run predates V14.4 and covers process
+termination. Physical power cuts require separate testing.
+
+### Summary Table
+
+| Operation | pre-fsync | post-fsync | mid-write | no-fsync |
+|---|---|---|---|---|
+| write | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| write-large | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | 🟨 PASS+WARN 100/100 | 🟨 PASS+WARN 100/100 |
+| mkdir | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| rename | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| rename-cross | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| unlink | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| rmdir | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| truncate-shrink | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| truncate-grow | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+| mixed | 🟨 PASS+WARN 100/100 | ✅ PASS 100/100 | N/A | 🟨 PASS+WARN 100/100 |
+
+### Warning Classes
+
+| Operation | Barrier | WARN_C1 | WARN_C2 |
+|---|---|---:|---:|
+| write | pre-fsync | 100 | 0 |
+| write | post-fsync | 0 | 0 |
+| write | no-fsync | 100 | 0 |
+| write-large | pre-fsync | 100 | 0 |
+| write-large | post-fsync | 0 | 0 |
+| write-large | mid-write | 0 | 100 |
+| write-large | no-fsync | 100 | 0 |
+| mkdir | pre-fsync | 100 | 0 |
+| mkdir | post-fsync | 0 | 0 |
+| mkdir | no-fsync | 100 | 0 |
+| rename | pre-fsync | 100 | 0 |
+| rename | post-fsync | 0 | 0 |
+| rename | no-fsync | 100 | 0 |
+| rename-cross | pre-fsync | 100 | 0 |
+| rename-cross | post-fsync | 0 | 0 |
+| rename-cross | no-fsync | 100 | 0 |
+| unlink | pre-fsync | 100 | 0 |
+| unlink | post-fsync | 0 | 0 |
+| unlink | no-fsync | 100 | 0 |
+| rmdir | pre-fsync | 100 | 0 |
+| rmdir | post-fsync | 0 | 0 |
+| rmdir | no-fsync | 100 | 0 |
+| truncate-shrink | pre-fsync | 100 | 0 |
+| truncate-shrink | post-fsync | 0 | 0 |
+| truncate-shrink | no-fsync | 100 | 0 |
+| truncate-grow | pre-fsync | 100 | 0 |
+| truncate-grow | post-fsync | 0 | 0 |
+| truncate-grow | no-fsync | 100 | 0 |
+| mixed | pre-fsync | 100 | 0 |
+| mixed | post-fsync | 0 | 0 |
+| mixed | no-fsync | 100 | 0 |
+
+## V14.2 — 24 September 2026
+
 > Generated: 2026-09-24 15:53 UTC  
 > Iterations per cell: 10  
 > Total: 310 passed, 0 failed  
